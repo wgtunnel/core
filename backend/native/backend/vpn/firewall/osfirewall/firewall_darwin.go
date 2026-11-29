@@ -56,7 +56,9 @@ type DarwinFirewall struct {
 	tunName    string
 	listenPort uint16
 	localNets  []netip.Prefix
-	peerPass   []netip.Prefix
+	// the active tunnel's DisallowedIPs, passed with localNets
+	tunnelExcepts []netip.Prefix
+	peerPass      []netip.Prefix
 
 	v6Available bool
 
@@ -216,6 +218,20 @@ func (f *DarwinFirewall) AllowLocalNetworks(prefixes []netip.Prefix) error {
 	return f.reconcileLocked()
 }
 
+func (f *DarwinFirewall) SetTunnelExceptions(prefixes []netip.Prefix) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tunnelExcepts = append([]netip.Prefix(nil), prefixes...)
+	if !f.IsEnabled() {
+		return nil
+	}
+	return f.reconcileLocked()
+}
+
+func (f *DarwinFirewall) allowedNets() []netip.Prefix {
+	return append(append([]netip.Prefix(nil), f.localNets...), f.tunnelExcepts...)
+}
+
 func (f *DarwinFirewall) RemoveLocalNetworks() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -239,13 +255,16 @@ func (f *DarwinFirewall) Disable() error {
 	prevPersist := f.persistKillSwitch.Load()
 	prevTun, prevPort := f.tunName, f.listenPort
 	prevPeer := f.peerPass
+	prevExcepts := f.tunnelExcepts
 	f.tunnelReqV4.Store(false)
 	f.tunnelReqV6.Store(false)
 	f.persistKillSwitch.Store(false)
 	f.tunName = ""
 	f.listenPort = 0
 	f.peerPass = nil
+	f.tunnelExcepts = nil
 	if err := f.reconcileLocked(); err != nil {
+		f.tunnelExcepts = prevExcepts
 		f.tunnelReqV4.Store(prev4)
 		f.tunnelReqV6.Store(prev6)
 		f.persistKillSwitch.Store(prevPersist)
@@ -445,7 +464,7 @@ func (f *DarwinFirewall) buildRules(wantV4, wantV6 bool) string {
 	var b strings.Builder
 	b.WriteString("# wgtunnel kill-switch anchor (ephemeral)\n")
 
-	pass := prefixTable(f.localNets)
+	pass := prefixTable(f.allowedNets())
 	writeTable(&b, "wgtunnel_pass", pass)
 	peers := prefixTable(f.peerPass)
 	writeTable(&b, "wgtunnel_peers", peers)
@@ -511,7 +530,7 @@ func (f *DarwinFirewall) buildRules(wantV4, wantV6 bool) string {
 // keepLocked describes the traffic the anchor passes, for the state kill.
 func (f *DarwinFirewall) keepLocked() pfKeep {
 	k := pfKeep{tun: f.tunName, listenPort: f.listenPort, vmIfaces: f.vmIfaces}
-	k.pass = append(k.pass, f.localNets...)
+	k.pass = append(k.pass, f.allowedNets()...)
 	k.peers = append(k.peers, f.peerPass...)
 	if f.tunName != "" {
 		k.tunNets = ifacePrefixes(f.tunName)

@@ -104,6 +104,7 @@ object ConfigFormatter {
             peer.allowedIPs,
             peer.presharedKey,
             peer.persistentKeepalive,
+            peer.disallowedIPs,
         )
     }
 
@@ -127,10 +128,12 @@ object ConfigFormatter {
         allowedIPs: String?,
         presharedKey: String?,
         persistentKeepalive: String?,
+        disallowedIPs: String? = null,
     ) {
         sb.appendLine("PublicKey = $publicKey")
         endpoint?.let { sb.appendLine("Endpoint = $it") }
         allowedIPs?.let { sb.appendLine("AllowedIPs = $it") }
+        disallowedIPs?.takeIf { it.isNotBlank() }?.let { sb.appendLine("DisallowedIPs = $it") }
         if (
             presharedKey != null && presharedKey != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
         ) {

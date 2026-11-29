@@ -119,6 +119,9 @@ func createInterface(ifName string, config string) int32 {
 	}
 
 	cfg, err := parseToRouterConfig(conf, 0)
+	if err == nil {
+		cfg.Exceptions = router.TunnelExceptions(config)
+	}
 	if err != nil {
 		_ = rt.Close()
 		_ = tunDev.Close()
@@ -218,6 +221,7 @@ func startVpn(
 	if rt != nil {
 		if conf, err := wireproxyawg.ParseConfigString(config); err == nil {
 			if cfg, err := parseToRouterConfig(conf, 0); err == nil {
+				cfg.Exceptions = router.TunnelExceptions(config)
 				applyFakeDNSOverride(cfg, dnsConfig)
 				mergeOuterPeerEndpoints(cfg, outerConfig)
 				_ = rt.Set(cfg)

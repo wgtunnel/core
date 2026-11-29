@@ -41,6 +41,8 @@ const tag = "Router"
 const underlaySettle = time.Second
 
 type windowsRouter struct {
+	// exceptions is the tunnel's DisallowedIPs the firewall was last given
+	exceptions []netip.Prefix
 	// mu serializes Set with the endpoint route refresh that follows network changes.
 	mu sync.Mutex
 
@@ -170,6 +172,7 @@ func (r *windowsRouter) Set(c *router.Config) error {
 }
 
 func (r *windowsRouter) syncFirewallState(newC *router.Config, requiresKSv4, requiresKSv6 bool) error {
+	syncExceptions(r.fw, &r.exceptions, newC)
 	requiresKS := requiresKSv4 || requiresKSv6
 
 	if !requiresKS && !r.fw.IsEnabled() {
@@ -333,6 +336,7 @@ func (r *windowsRouter) Close() error {
 	}
 
 	r.cancel()
+	syncExceptions(r.fw, &r.exceptions, nil)
 
 	log.Debug(tag, "Router closed")
 	return nil

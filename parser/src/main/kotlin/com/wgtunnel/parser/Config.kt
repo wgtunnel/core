@@ -1,6 +1,7 @@
 package com.wgtunnel.parser
 
 import com.wgtunnel.parser.crypto.Key
+import com.wgtunnel.parser.util.AllowedIpsCalculator
 import com.wgtunnel.parser.util.ConfigFormatter
 import com.wgtunnel.parser.util.getBool
 import com.wgtunnel.parser.util.getInt
@@ -42,6 +43,34 @@ data class Config(
     }
         .trim()
 
+    /** AllowedIPs narrowed by DisallowedIPs, the config the engine and the OS are given. */
+    fun resolved(): Config = copy(peers = peers.map { it.resolved() })
+
+    /**
+     * For other WireGuard apps, which don't know DisallowedIPs. AllowedIPs holds the calculated
+     * ranges and the original two lines are kept as comments, which WG Tunnel restores on import.
+     */
+    fun asCompatibleQuickString(): String =
+        copy(
+                peers =
+                    peers.map { peer ->
+                        if (peer.disallowedIPs.isNullOrBlank()) peer
+                        else
+                            peer
+                                .resolved()
+                                .copy(
+                                    disallowedIPs = null,
+                                    comments =
+                                        peer.comments +
+                                            listOf(
+                                                "$COMPAT_MARKER AllowedIPs = ${peer.allowedIPs.orEmpty()}",
+                                                "$COMPAT_MARKER DisallowedIPs = ${peer.disallowedIPs}",
+                                            ),
+                                )
+                    },
+            )
+            .asQuickString()
+
     fun rotateInterfaceKey(): Config {
         val privateKey = Key.generatePrivateKey()
         val newInterface = `interface`.copy(privateKey = privateKey.toBase64())
@@ -49,6 +78,8 @@ data class Config(
     }
 
     companion object {
+        private const val COMPAT_MARKER = "# WGTunnel"
+
         // Strips a leading UTF-8 BOM that some routers/export tools write config files
         // with one
         private fun normalizeConfigText(configString: String): String =
@@ -123,6 +154,7 @@ data class Config(
                     val key =
                         when (lowerKey) {
                             "allowedips" -> "AllowedIPs"
+                            "disallowedips" -> "DisallowedIPs"
                             "address" -> "Address"
                             "dns" -> "DNS"
                             "presharedkey" -> "PresharedKey"
@@ -271,13 +303,42 @@ data class Config(
 
         private fun buildPeer(m: Map<String, String>, comments: List<String>) =
             PeerSection(
-                publicKey = m["PublicKey"] ?: "",
-                allowedIPs = m["AllowedIPs"],
-                endpoint = m["Endpoint"],
-                presharedKey = m["PresharedKey"] ?: m["PreSharedKey"],
-                persistentKeepalive = m["PersistentKeepalive"]?.trim()?.takeIf { it.isNotEmpty() },
-                comments = comments,
-            )
+                    publicKey = m["PublicKey"] ?: "",
+                    allowedIPs = m["AllowedIPs"],
+                    disallowedIPs = m["DisallowedIPs"]?.trim()?.takeIf { it.isNotEmpty() },
+                    endpoint = m["Endpoint"],
+                    presharedKey = m["PresharedKey"] ?: m["PreSharedKey"],
+                    persistentKeepalive =
+                        m["PersistentKeepalive"]?.trim()?.takeIf { it.isNotEmpty() },
+                    comments = comments,
+                )
+                .restoredFromCompatibleExport()
+
+        // Brings back the original lines asCompatibleQuickString kept as comments, but only while
+        // they still produce this AllowedIPs, so an edit made in another app is kept.
+        private fun PeerSection.restoredFromCompatibleExport(): PeerSection {
+            if (disallowedIPs != null) return this
+            fun marker(key: String) = comments.firstNotNullOfOrNull { line ->
+                line
+                    .takeIf { it.startsWith(COMPAT_MARKER) }
+                    ?.removePrefix(COMPAT_MARKER)
+                    ?.trim()
+                    ?.takeIf { it.startsWith(key, ignoreCase = true) }
+                    ?.substringAfter("=")
+                    ?.trim()
+            }
+            val allowed = marker("AllowedIPs") ?: return this
+            val disallowed = marker("DisallowedIPs")?.takeIf { it.isNotEmpty() } ?: return this
+            val restored = copy(allowedIPs = allowed, disallowedIPs = disallowed)
+            fun ranges(value: String?) =
+                AllowedIpsCalculator.subtract(
+                        value?.split(",")?.map { it.trim() }.orEmpty(),
+                        emptyList(),
+                    )
+                    .toSet()
+            if (ranges(restored.effectiveAllowedIPs) != ranges(allowedIPs)) return this
+            return restored.copy(comments = comments.filterNot { it.startsWith(COMPAT_MARKER) })
+        }
 
         fun parseEndpoint(endpoint: String): Pair<String?, String?> {
             var host: String

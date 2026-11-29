@@ -45,6 +45,8 @@ const (
 )
 
 type linuxRouter struct {
+	// exceptions is the tunnel's DisallowedIPs the firewall was last given
+	exceptions  []netip.Prefix
 	iface       string
 	fw          *osfirewall.LinuxFirewall
 	prevConfig  *router.Config
@@ -148,6 +150,7 @@ func (r *linuxRouter) Close() error {
 		_ = r.fw.RemoveTunnelBypasses(r.iface)
 		_ = r.fw.SetTunnelRequirement(false, false)
 	}
+	syncExceptions(r.fw, &r.exceptions, nil)
 	log.Debug(tag, "Router closed")
 	return nil
 }
@@ -266,6 +269,7 @@ func (r *linuxRouter) updatePrevState(newC *router.Config) {
 }
 
 func (r *linuxRouter) syncFirewallState(newC *router.Config) error {
+	syncExceptions(r.fw, &r.exceptions, newC)
 	// A full tunnel blocks a family the tun cannot carry
 	requiresKSv4 := familyIsolated(newC, true)
 	requiresKSv6 := familyIsolated(newC, false)

@@ -80,6 +80,7 @@ type LinuxFirewall struct {
 
 	localAddrRules []*nftables.Rule            // For tracking AllowedLocalNetworks rules
 	localNets      []netip.Prefix              // allowed local networks, applied whenever blocking
+	tunnelExcepts  []netip.Prefix              // the active tunnel's DisallowedIPs, applied with localNets
 	tunnelRules    map[string][]*nftables.Rule // For tracking iface tunnel bypass rules
 
 	// tables an earlier process left, until taken over or removed
@@ -299,6 +300,7 @@ func (f *LinuxFirewall) Disable() error {
 	f.tunnelReqV6.Store(false)
 	f.persistKillSwitch.Store(false)
 	f.leftover = false
+	f.tunnelExcepts = nil
 
 	log.Debug(tag, "Firewall cleaned up and kill switch disabled")
 	return nil
@@ -314,9 +316,23 @@ func (f *LinuxFirewall) AllowLocalNetworks(prefixes []netip.Prefix) error {
 	return f.applyLocalNets()
 }
 
-// applyLocalNets adds accept rules for localNets on every blocking table.
+func (f *LinuxFirewall) SetTunnelExceptions(prefixes []netip.Prefix) error {
+	f.tunnelExcepts = append([]netip.Prefix(nil), prefixes...)
+	f.removeLocalAddrRules()
+	if !f.IsEnabled() {
+		return nil
+	}
+	return f.applyLocalNets()
+}
+
+func (f *LinuxFirewall) allowedNets() []netip.Prefix {
+	return append(append([]netip.Prefix(nil), f.localNets...), f.tunnelExcepts...)
+}
+
+// applyLocalNets adds accept rules for localNets and the tunnel's exceptions on every blocking
+// table.
 func (f *LinuxFirewall) applyLocalNets() error {
-	prefixes := f.localNets
+	prefixes := f.allowedNets()
 	if len(prefixes) == 0 {
 		return nil
 	}
@@ -374,7 +390,10 @@ func (f *LinuxFirewall) applyLocalNets() error {
 func (f *LinuxFirewall) RemoveLocalNetworks() error {
 	f.localNets = nil
 	f.removeLocalAddrRules()
-	return nil
+	if !f.IsEnabled() {
+		return nil
+	}
+	return f.applyLocalNets()
 }
 
 // removeLocalAddrRules deletes the tracked accept rules. They are re-found first, as a rule
@@ -762,7 +781,7 @@ func (f *LinuxFirewall) reconcile() error {
 	}
 
 	// Newly blocking tables need the local network accept rules too
-	if len(f.localNets) > 0 {
+	if len(f.allowedNets()) > 0 {
 		f.removeLocalAddrRules()
 		if err := f.applyLocalNets(); err != nil {
 			return fmt.Errorf("allow local networks: %w", err)

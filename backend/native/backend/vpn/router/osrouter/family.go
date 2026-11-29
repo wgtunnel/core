@@ -7,22 +7,38 @@
 
 package osrouter
 
-import "github.com/wgtunnel/backend/vpn/router"
+import (
+	"net/netip"
+	"slices"
+
+	"github.com/wgtunnel/backend/log"
+	"github.com/wgtunnel/backend/vpn/router"
+)
+
+// syncExceptions hands the firewall the tunnel's exceptions when they changed. applied holds
+// what it has now.
+func syncExceptions(
+	fw interface{ SetTunnelExceptions([]netip.Prefix) error },
+	applied *[]netip.Prefix,
+	c *router.Config,
+) {
+	var want []netip.Prefix
+	if c != nil {
+		want = c.Exceptions
+	}
+	if slices.Equal(*applied, want) {
+		return
+	}
+	if err := fw.SetTunnelExceptions(want); err != nil {
+		log.Error(tag, "set tunnel exceptions: %v", err)
+		return
+	}
+	*applied = slices.Clone(want)
+}
 
 // familyCaptures reports whether this config has a default route for the family.
 func familyCaptures(c *router.Config, v4 bool) bool {
-	if c == nil {
-		return false
-	}
-	for _, rt := range c.Routes {
-		if rt.Bits() != 0 {
-			continue
-		}
-		if (v4 && rt.Addr().Is4()) || (!v4 && rt.Addr().Is6()) {
-			return true
-		}
-	}
-	return false
+	return c.CapturesFamily(v4)
 }
 
 func hasFamilyAddress(c *router.Config, v4 bool) bool {

@@ -58,6 +58,7 @@ type WindowsFirewall struct {
 	tunRules        []*wf.Rule
 	localAddrRules  []*wf.Rule
 	localNets       []netip.Prefix // allowed local networks, applied whenever blocking
+	tunnelExcepts   []netip.Prefix // the active tunnel's DisallowedIPs, applied with localNets
 	permittedRoutes map[netip.Prefix][]*wf.Rule
 
 	// rules an earlier process left in our sublayer, until taken over or removed
@@ -183,15 +184,32 @@ func (f *WindowsFirewall) AllowLocalNetworks(addrs []netip.Prefix) error {
 	return f.applyLocalNets()
 }
 
-// applyLocalNets adds the permit rules for localNets. Caller holds f.mu.
+func (f *WindowsFirewall) SetTunnelExceptions(prefixes []netip.Prefix) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.tunnelExcepts = append([]netip.Prefix(nil), prefixes...)
+	f.removeLocalAddrRules()
+	if !f.IsEnabled() {
+		return nil
+	}
+	return f.applyLocalNets()
+}
+
+func (f *WindowsFirewall) allowedNets() []netip.Prefix {
+	return append(append([]netip.Prefix(nil), f.localNets...), f.tunnelExcepts...)
+}
+
+// applyLocalNets adds the permit rules for localNets and the tunnel's exceptions. Caller holds
+// f.mu.
 func (f *WindowsFirewall) applyLocalNets() error {
-	if len(f.localNets) == 0 || f.localAddrRules != nil {
+	allowed := f.allowedNets()
+	if len(allowed) == 0 || f.localAddrRules != nil {
 		return nil
 	}
 	if err := f.ensureSession(); err != nil {
 		return fmt.Errorf("ensure WFP session: %w", err)
 	}
-	addedByPrefix, err := f.addPermissiveRulesForPrefixes(f.localNets, "bypass for local addr ")
+	addedByPrefix, err := f.addPermissiveRulesForPrefixes(allowed, "bypass for local addr ")
 	if err != nil {
 		return err
 	}
@@ -214,7 +232,10 @@ func (f *WindowsFirewall) RemoveLocalNetworks() error {
 	defer f.mu.Unlock()
 	f.localNets = nil
 	f.removeLocalAddrRules()
-	return nil
+	if !f.IsEnabled() {
+		return nil
+	}
+	return f.applyLocalNets()
 }
 
 func (f *WindowsFirewall) IsAllowLocalNetworksEnabled() bool {
@@ -581,6 +602,7 @@ func (f *WindowsFirewall) Disable() error {
 	f.tunnelReqV4.Store(false)
 	f.tunnelReqV6.Store(false)
 	f.persistKillSwitch.Store(false)
+	f.tunnelExcepts = nil
 	log.Debug(tag, "Firewall fully disabled")
 	return nil
 }

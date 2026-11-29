@@ -50,4 +50,9 @@ type Firewall interface {
 
 	// IsAllowLocalNetworksEnabled reports whether local networks are set
 	IsAllowLocalNetworksEnabled() bool
+
+	// SetTunnelExceptions sets the ranges the active tunnel's config keeps out of the tunnel
+	// (DisallowedIPs). Like local networks they are allowed whenever the firewall blocks, but they
+	// belong to the tunnel and are cleared with it. Empty removes them.
+	SetTunnelExceptions([]netip.Prefix) error
 }

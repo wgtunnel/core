@@ -59,6 +59,33 @@ object AllowedIpsCalculator {
         return result.sorted()
     }
 
+    /**
+     * [allowed] minus [disallowed], as the fewest CIDRs. Each family is subtracted on its own, and
+     * an entry that isn't a valid CIDR is left out.
+     */
+    fun subtract(allowed: Collection<String>, disallowed: Collection<String>): List<String> {
+        val removed = disallowed.mapNotNull(::parseBlock)
+        val kept =
+            allowed.mapNotNull(::parseBlock).flatMap { block ->
+                removed
+                    .filter { it.ipVersion == block.ipVersion }
+                    .fold(listOf(block)) { pieces, cut ->
+                        pieces.flatMap { piece -> piece.subtract(cut)?.toList().orEmpty() }
+                    }
+            }
+        return kept
+            .groupBy { it.ipVersion }
+            .toSortedMap()
+            .values
+            .flatMap { blocks ->
+                blocks.first().mergeToPrefixBlocks(*blocks.toTypedArray()).toList()
+            }
+            .map { it.toCanonicalString() }
+    }
+
+    private fun parseBlock(cidr: String): IPAddress? =
+        IPAddressString(cidr.trim()).takeIf { it.isValid }?.address?.toPrefixBlock()
+
     private fun parseHost(dns: String): IPAddress? {
         return try {
             val ipString = IPAddressString(dns.trim())
