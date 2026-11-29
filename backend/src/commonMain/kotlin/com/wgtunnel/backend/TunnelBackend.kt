@@ -33,6 +33,7 @@ import com.wgtunnel.backend.util.freshBounceFamily
 import com.wgtunnel.backend.util.hasDynamicEndpoints
 import com.wgtunnel.backend.util.hasIpv6Peers
 import com.wgtunnel.backend.util.initialBootstrapFamily
+import com.wgtunnel.backend.util.peerIpv6Support
 import com.wgtunnel.backend.util.rebuildModeWithHostMap
 import com.wgtunnel.backend.util.withEndpointsFrom
 import com.wgtunnel.backend.util.withResolvedEndpoints
@@ -296,12 +297,14 @@ class TunnelBackend(
         val bootstrapResolution =
             endpointResolver.resolve(mode, tunnelDnsConfig, listOfNotNull(outerConfig))
 
-        // select peer endpoint IP family based on network state and preference
+        // select peer endpoint IP family based on network state and preference. A multihop exit
+        // reaches its peers through the entry tunnel, so its family follows that tunnel instead.
         val networkIpv6 = awaitIpv6Support()
-        val familyOverride = initialBootstrapFamily(tunnel.ipStrategy, networkIpv6)
+        val peerIpv6 = peerIpv6Support(outerConfig, networkIpv6)
+        val familyOverride = initialBootstrapFamily(tunnel.ipStrategy, peerIpv6)
         log.i {
             "Endpoint family: strategy=${tunnel.ipStrategy::class.simpleName} " +
-                "networkIpv6=$networkIpv6 → $familyOverride"
+                "networkIpv6=$networkIpv6 peerIpv6=$peerIpv6 → $familyOverride"
         }
 
         // No current endpoints yet, builds host map based on family preference
@@ -309,10 +312,17 @@ class TunnelBackend(
             bootstrapResolution.toHostMap(
                 currentEndpoints = emptyMap(),
                 familyOverride = familyOverride,
-                networkIpv6 = networkIpv6,
+                networkIpv6 = peerIpv6,
             )
         val runtimeMode = mode.rebuildModeWithHostMap(hostMap)
-        val runtimeOuter = outerConfig?.withResolvedEndpoints(hostMap)
+        val runtimeOuter =
+            outerConfig?.withResolvedEndpoints(
+                bootstrapResolution.toHostMap(
+                    currentEndpoints = emptyMap(),
+                    familyOverride = initialBootstrapFamily(tunnel.ipStrategy, networkIpv6),
+                    networkIpv6 = networkIpv6,
+                ),
+            )
         mode.config.peers.forEach { peer ->
             val chosen = runtimeMode.config.peers.firstOrNull { it.publicKey == peer.publicKey }
             val resolved = hostMap[peer.publicKey]
@@ -494,19 +504,33 @@ class TunnelBackend(
 
         val currentEndpoints = currentActiveConfig.peers.associate { it.publicKey to it.endpoint }
         val networkIpv6 = networkMonitor.networkState.value.ipv6Support()
+        val outer = activeOuterConfig(tunnel.id)
+        val peerIpv6 = peerIpv6Support(outer, networkIpv6)
         val previousResolution = _status.value.activeTunnels[tunnel.id]?.lastBootstrapResolution
-        val mergedResolution = bootstrapResult.mergeWith(previousResolution, networkIpv6)
+        val mergedResolution = bootstrapResult.mergeWith(previousResolution, peerIpv6)
 
         val familyOverride =
-            freshBounceFamily(tunnel.ipStrategy, networkIpv6, currentActiveConfig.hasIpv6Peers())
+            freshBounceFamily(tunnel.ipStrategy, peerIpv6, currentActiveConfig.hasIpv6Peers())
 
         val hostMap =
             mergedResolution.toHostMap(
                 currentEndpoints = currentEndpoints,
                 familyOverride = familyOverride,
-                networkIpv6 = networkIpv6,
+                networkIpv6 = peerIpv6,
             )
         val runtimeMode = mode.rebuildModeWithHostMap(hostMap)
+        val outerHostMap = outer?.let {
+            mergedResolution.toHostMap(
+                currentEndpoints = it.peers.associate { peer -> peer.publicKey to peer.endpoint },
+                familyOverride =
+                    freshBounceFamily(
+                        tunnel.ipStrategy,
+                        networkIpv6,
+                        it.peers.any { peer -> peer.endpoint?.contains('[') == true },
+                    ),
+                networkIpv6 = networkIpv6,
+            )
+        }
 
         updateActiveTunnel(tunnel.id) {
             it.copy(
@@ -521,7 +545,7 @@ class TunnelBackend(
             mode,
             runtimeMode,
             mergedResolution.resolvedTunnelDnsConfig,
-            outerConfig = resolvedOuterConfig(tunnel.id, hostMap),
+            outerConfig = resolvedOuterConfig(tunnel.id, outerHostMap),
             dnsUnchanged = mergedResolution.resolvedTunnelDnsConfig == tunnelDnsConfig,
         )
         return true
@@ -961,7 +985,14 @@ class TunnelBackend(
                                                             BootstrapState.UpdatingPeers,
                                                 lastResolvedPeers =
                                                     active.lastBootstrapResolution?.peerKeyResults,
-                                                networkIpv6 = network.ipv6Support(),
+                                                // Recovery only moves this tunnel's own peers,
+                                                // which a multihop exit reaches through its
+                                                // entry tunnel.
+                                                networkIpv6 =
+                                                    peerIpv6Support(
+                                                        active.outerConfig,
+                                                        network.ipv6Support(),
+                                                    ),
                                                 activeNetworkKey = network.key,
                                                 networkValidated = network.isValidated,
                                                 deviceAwake = power.awake,

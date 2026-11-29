@@ -100,6 +100,7 @@ internal class TunnelRecovery(
     fun start(scope: CoroutineScope): Job = scope.launch {
         launch { runFailureRecovery() }
         launch { runIpv6EndpointRecoveryJob() }
+        launch { runNoIpv6NetworkJob() }
     }
 
     private enum class LoopStep {
@@ -717,6 +718,61 @@ internal class TunnelRecovery(
                     Ipv6UpgradeResult.Upgraded ->
                         lastIpv6RecoveryNetworkKey.store(snap.activeNetworkKey)
                 }
+            }
+        }
+    }
+
+    /**
+     * Moves hostname peers off IPv6 when the network has none, without waiting for a failure
+     * episode. Packets still reaching the old IPv6 address (cellular kept up next to Wi-Fi) report
+     * the tunnel healthy while every send fails, which keeps ending episodes before the IPv4
+     * fallback runs.
+     */
+    @OptIn(ExperimentalAtomicApi::class)
+    private fun CoroutineScope.runNoIpv6NetworkJob() {
+        launch {
+            val snapshots =
+                host
+                    .observe()
+                    .stateIn(
+                        scope = this,
+                        started = SharingStarted.Eagerly,
+                        initialValue =
+                            Snapshot(
+                                shouldArmFailureRecovery = false,
+                                shouldKeepFailureRecoveryEpisode = false,
+                                transportHealthy = false,
+                                bootstrapPending = false,
+                                lastResolvedPeers = null,
+                                networkIpv6 = Ipv6Support.Unknown,
+                                activeNetworkKey = null,
+                                deviceAwake = false,
+                            ),
+                    )
+
+            fun lacksIpv6(snap: Snapshot): Boolean =
+                snap.recovery.ipv4Fallback &&
+                    snap.networkIpv6 == Ipv6Support.Unavailable &&
+                    snap.activeNetworkKey != null &&
+                    !snap.bootstrapPending
+
+            var handledKey: String? = null
+            while (isActive) {
+                val candidate = snapshots.first {
+                    lacksIpv6(it) && it.activeNetworkKey != handledKey
+                }
+                // IPv6 can come up a moment after the network does
+                delay(stabilizeWindow)
+                val snap = snapshots.value
+                if (!lacksIpv6(snap) || snap.activeNetworkKey != candidate.activeNetworkKey)
+                    continue
+                handledKey = snap.activeNetworkKey
+                if (host.getActiveConfig()?.hasIpv6Peers(dynamicPeerKeys) != true) continue
+                log.i {
+                    "Ipv4 Fallback: network ${snap.activeNetworkKey} has no IPv6, moving peers " +
+                        "to IPv4 for tunnel $tunnelId"
+                }
+                tryLightIpv4Fallback(snap)
             }
         }
     }

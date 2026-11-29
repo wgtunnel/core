@@ -192,8 +192,9 @@ func updateVpnTunnelPeers(handle int32, settings string) int32 {
 		log.Error(tag, "IpcSet: %v", err)
 		return -1
 	}
-	// Retries may have stopped during a long outage, so reach the new endpoints now
-	util.KickHandshakes(tunHandle.device, conf.Device.Peers, tag)
+	// A new endpoint needs a new handshake. Some servers drop data from an address the
+	// session didn't start on, so a keepalive there waits for the 2 minute rekey.
+	util.ForceHandshakes(tunHandle.device, tag)
 
 	log.Debug(tag, "Configuration updated successfully with handle %d", handle)
 	return 0

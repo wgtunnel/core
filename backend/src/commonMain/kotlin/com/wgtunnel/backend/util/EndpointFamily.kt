@@ -3,6 +3,7 @@ package com.wgtunnel.backend.util
 import com.wgtunnel.backend.Tunnel
 import com.wgtunnel.backend.enums.FamilyOverride
 import com.wgtunnel.backend.enums.Ipv6Support
+import com.wgtunnel.parser.Config
 
 /** Family for the first bootstrap, before any peer has a current endpoint. */
 internal fun initialBootstrapFamily(
@@ -39,3 +40,21 @@ internal fun freshBounceFamily(
     } else {
         FamilyOverride.MatchCurrent
     }
+
+/**
+ * IPv6 support for the exit hop of a multihop tunnel. Its endpoint is reached through the entry
+ * tunnel, so what counts is whether that tunnel carries IPv6, not the network under it.
+ */
+internal fun Config.tunnelIpv6Support(): Ipv6Support =
+    if (
+        `interface`.hasIpv6Address &&
+            peers.any { peer -> peer.allowedIPs?.split(",")?.any { ':' in it } == true }
+    ) {
+        Ipv6Support.Available
+    } else {
+        Ipv6Support.Unavailable
+    }
+
+/** IPv6 support for a tunnel's own peers, through the entry tunnel when there is one. */
+internal fun peerIpv6Support(outerConfig: Config?, networkIpv6: Ipv6Support): Ipv6Support =
+    outerConfig?.tunnelIpv6Support() ?: networkIpv6
