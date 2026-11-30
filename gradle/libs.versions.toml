@@ -11,7 +11,7 @@ vanniktechMavenPublish = "0.37.0"
 kotlinx-serialization = "1.13.0"
  # Corutines
 kotlinx-coroutines = "1.11.0"
-ktfmt = "0.28.0"
+ktfmt = "0.29.0"
 
 kermit = "2.2.0"
 
