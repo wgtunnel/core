@@ -6,6 +6,12 @@ config parsing, tunnel orchestration, tunnel recovery, DNS bootstrap, and native
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Maven Central](https://img.shields.io/maven-central/v/com.wgtunnel/backend.svg)](https://central.sonatype.com/search?q=g:com.wgtunnel)
 
+<!-- TOP-SPONSORS-START -->
+**Sponsored by**
+
+<a href="https://getblancvpn.com"><img src="https://raw.githubusercontent.com/wgtunnel/sponsors/master/output/top/blancvpn.svg" alt="BlancVPN" height="64" /></a>
+<!-- TOP-SPONSORS-END -->
+
 ## Modules
 
 | Artifact | Description |
@@ -62,6 +68,18 @@ dependencies {
 ```
 
 Replace `<version>` with the latest Maven Central version.
+
+## Sponsors
+
+WG Tunnel would not be possible without the sponsors that keep it going. Thank you so much to everyone below, and to everyone who supports the project privately. ❤️
+
+If WG Tunnel is useful to you, please consider [sponsoring the project](https://github.com/sponsors/zaneschepke).
+
+<p align="center">
+  <a href="https://github.com/wgtunnel/sponsors">
+    <img src="https://raw.githubusercontent.com/wgtunnel/sponsors/master/output/sponsors.svg" alt="WG Tunnel sponsors" />
+  </a>
+</p>
 
 ## License
 
