@@ -104,8 +104,10 @@ func StartOuterIfSet(outerConfig string, bypass bool) (*Outer, conn.Bind, error)
 	return o, bind.NewNetstackBind(o.Tnet, o.Addrs), nil
 }
 
-// AdjustInnerMTU drops the inner MTU so a full inner packet fits in the outer
-// tunnel. No-op when there is no outer hop.
+// AdjustInnerMTU gives an inner hop with no MTU one that fits in the outer tunnel.
+// The client sizes both hops (MultihopMtu), including an inner MTU deliberately
+// larger than the outer to keep IPv6 working, so a set MTU is left alone. No-op
+// when there is no outer hop.
 func AdjustInnerMTU(inner *wireproxyawg.DeviceConfig, outer *Outer) {
 	if inner == nil || outer == nil {
 		return
@@ -114,7 +116,7 @@ func AdjustInnerMTU(inner *wireproxyawg.DeviceConfig, outer *Outer) {
 	if maxInner < minInnerMTU {
 		maxInner = minInnerMTU
 	}
-	if inner.MTU <= 0 || inner.MTU > maxInner {
+	if inner.MTU <= 0 {
 		log.Debug(tag, "inner MTU %d -> %d (outer %d)", inner.MTU, maxInner, outer.MTU)
 		inner.MTU = maxInner
 	}

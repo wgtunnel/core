@@ -171,10 +171,11 @@ class TunnelBackend(
 
             // AllowedIPs is narrowed by DisallowedIPs here, so the engine, routes and recovery see
             // the ranges that really go through the tunnel.
-            // For multihop we grow the entry MTU to carry a full exit packet, capped to a physical
-            // ceiling. No-op for single hop.
-            val (balancedConfig, outerConfig) =
+            // MTUs are sized here: multihop fits the exit inside the entry, and an IPv6 tunnel is
+            // never run below the 1280 IPv6 needs.
+            val (balancedConfig, outerConfig, mtuAdjustments) =
                 MultihopMtu.balance(mode.config.resolved(), outerConfig?.resolved())
+            mtuAdjustments.forEach { log.i { "Tunnel ${tunnel.id}: $it" } }
             val mode = mode.withConfig(balancedConfig)
 
             addOrReplaceActiveTunnel(
