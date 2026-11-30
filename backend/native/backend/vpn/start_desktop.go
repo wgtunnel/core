@@ -290,7 +290,8 @@ func applyFakeDNSOverride(cfg *router.Config, dnsConfigJSON string) {
 }
 
 // mergeOuterPeerEndpoints replaces inner peer host-routes with the outer hop's
-// endpoints.
+// endpoints, and adds the outer hop's AllowedIPs to the routes: hop.NewSplitTUN sends
+// what only the entry covers straight through it.
 func mergeOuterPeerEndpoints(cfg *router.Config, outerConfig string) {
 	if cfg == nil || strings.TrimSpace(outerConfig) == "" {
 		return
@@ -305,6 +306,11 @@ func mergeOuterPeerEndpoints(cfg *router.Config, outerConfig string) {
 		return
 	}
 	cfg.PeerEndpoints = ocfg.PeerEndpoints
+	for _, p := range ocfg.Routes {
+		if !slices.Contains(cfg.Routes, p) {
+			cfg.Routes = append(cfg.Routes, p)
+		}
+	}
 }
 
 func parseToRouterConfig(conf *wireproxyawg.Configuration, listenPort uint16) (*router.Config, error) {

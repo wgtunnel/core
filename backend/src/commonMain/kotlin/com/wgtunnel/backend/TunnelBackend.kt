@@ -196,7 +196,7 @@ class TunnelBackend(
 
             val useFakeDns = tunnelDnsConfig != null || mode is BackendMode.Proxy.KillSwitchPrimary
 
-            setupServicesAndProtectorForMode(tunnel, mode, useFakeDns)
+            setupServicesAndProtectorForMode(tunnel, mode, useFakeDns, outerConfig)
 
             if (needsBootstrap(mode, tunnelDnsConfig, outerConfig)) {
                 pendingResolutionJobs[tunnel.id] =
@@ -680,6 +680,7 @@ class TunnelBackend(
         tunnel: Tunnel,
         mode: BackendMode,
         fakeDns: Boolean,
+        outerConfig: Config?,
     ) {
         when (mode) {
             is BackendMode.Proxy.KillSwitchPrimary -> {
@@ -695,7 +696,13 @@ class TunnelBackend(
                         "for ${tunnel.name} (id=${tunnel.id})"
                 }
                 val vpn = runtimeManager.getOrCreateVpnRuntime()
-                vpn.createTunInterface(tunnel, mode.config, fakeDns)
+                // A multihop entry's AllowedIPs are routed too: what only the entry covers goes
+                // straight through it.
+                val entryRoutes =
+                    outerConfig?.peers.orEmpty().flatMap { peer ->
+                        peer.allowedIPs?.split(",").orEmpty().map { it.trim() }
+                    }
+                vpn.createTunInterface(tunnel, mode.config, fakeDns, entryRoutes)
             }
         }
     }

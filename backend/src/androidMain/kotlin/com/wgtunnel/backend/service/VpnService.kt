@@ -302,7 +302,12 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
         rebindHevSocks5Bridge()
     }
 
-    override suspend fun createTunInterface(tunnel: Tunnel, config: Config, fakeDns: Boolean) {
+    override suspend fun createTunInterface(
+        tunnel: Tunnel,
+        config: Config,
+        fakeDns: Boolean,
+        extraRoutes: List<String>,
+    ) {
         ensureVpnNetworkCallback()
         beginVpnNetworkAttempt()
         val intent = provider.createVpnConfigurePendingIntent(this)
@@ -340,19 +345,20 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
                             if (net.isIpv4) hasIpv4 = true else hasIpv6 = true
                         }
 
-                    // Parse peer routes
-                    config.peers.forEach { peer ->
-                        peer.allowedIPs
-                            ?.split(",")
-                            ?.map { it.trim() }
-                            ?.filter { it.isNotEmpty() }
-                            ?.forEach { entry ->
-                                val net = NetworkUtils.parseInetNetwork(entry)
-                                addRoute(net.hostAddress, net.prefixLength)
-                                if (net.prefixLength == 0) sawDefaultRoute = true
-                                if (net.isIpv4) hasIpv4 = true else hasIpv6 = true
-                            }
-                    }
+                    // Parse peer routes, plus a multihop entry's
+                    val peerRoutes =
+                        config.peers.flatMap { peer ->
+                            peer.allowedIPs?.split(",").orEmpty().map { it.trim() }
+                        }
+                    (peerRoutes + extraRoutes)
+                        .filter { it.isNotEmpty() }
+                        .distinct()
+                        .forEach { entry ->
+                            val net = NetworkUtils.parseInetNetwork(entry)
+                            addRoute(net.hostAddress, net.prefixLength)
+                            if (net.prefixLength == 0) sawDefaultRoute = true
+                            if (net.isIpv4) hasIpv4 = true else hasIpv6 = true
+                        }
 
                     // "Kill-switch" semantics (mirrors wireguard-android)
                     val isKillSwitchRouting = sawDefaultRoute && config.peers.size == 1

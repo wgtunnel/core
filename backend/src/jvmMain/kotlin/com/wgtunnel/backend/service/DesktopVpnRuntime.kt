@@ -8,10 +8,12 @@ import com.wgtunnel.parser.Config
 
 internal object DesktopVpnRuntime : VpnRuntime {
 
+    // Desktop routes are built natively from the configs, entry hop included.
     override suspend fun createTunInterface(
         tunnel: Tunnel,
         config: Config,
         fakeDns: Boolean,
+        extraRoutes: List<String>,
     ) {
         val interfaceName = WireGuardTunnelEngine.interfacePrefix() + "${tunnel.id}"
         val rc = DesktopVpnBackend.createInterface(interfaceName, config.asQuickString())

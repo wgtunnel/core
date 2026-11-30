@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 
@@ -72,17 +73,10 @@ func startVpnDevice(
 		}
 	}
 
-	tun, err := tunwrap.MaybeWrapTUN(baseTun, dnsConfigJSON, routes)
-	if err != nil {
-		// MaybeWrapTUN should close rawTUN on failure
-		log.Error(tag, "DNS wrap: %v", err)
-		return -1
-	}
-
 	outer, innerBind, err := hop.StartOuterIfSet(outerConfig, true)
 	if err != nil {
 		log.Error(tag, "outer hop: %v", err)
-		tun.Close()
+		baseTun.Close()
 		return -1
 	}
 	outerAttached := false
@@ -92,6 +86,19 @@ func startVpnDevice(
 		}
 	}()
 	hop.AdjustInnerMTU(conf.Device, outer)
+
+	// With an entry hop the device also routes the entry's AllowedIPs, see hop.NewSplitTUN.
+	deviceRoutes := routes
+	if outer != nil {
+		deviceRoutes = append(slices.Clone(routes), outer.Routes...)
+	}
+	wrapped, err := tunwrap.MaybeWrapTUN(baseTun, dnsConfigJSON, deviceRoutes)
+	if err != nil {
+		// MaybeWrapTUN should close rawTUN on failure
+		log.Error(tag, "DNS wrap: %v", err)
+		return -1
+	}
+	tun := hop.NewSplitTUN(wrapped, outer, routes)
 
 	statusCB := func(code device.StatusCode) {
 		// Serialized per tunnel, and skipped when Kotlin already applied this status.

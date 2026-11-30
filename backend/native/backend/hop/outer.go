@@ -22,12 +22,16 @@ const (
 	minInnerMTU = 576
 )
 
-// Outer is a netstack-only WireGuard device that carries an inner Device's UDP.
+// Outer is a netstack-only WireGuard device that carries an inner Device's UDP, and the device
+// traffic that NewSplitTUN routes to the entry alone.
 type Outer struct {
 	Dev   *device.Device
 	Tnet  *netstack.Net
 	MTU   int
 	Addrs []netip.Addr
+	// Routes are the entry peers' AllowedIPs.
+	Routes []netip.Prefix
+	tun    *outerTUN
 }
 
 var (
@@ -51,9 +55,14 @@ func Start(config string, bypass bool) (*Outer, error) {
 	if mtu <= 0 {
 		mtu = defaultMTU
 	}
-	tun, tnet, err := netstack.CreateNetTUN(setting.DeviceAddr, setting.DNS, mtu)
+	nsTun, tnet, err := netstack.CreateNetTUN(setting.DeviceAddr, setting.DNS, mtu)
 	if err != nil {
 		return nil, err
+	}
+	tun := newOuterTUN(nsTun)
+	var routes []netip.Prefix
+	for _, peer := range conf.Device.Peers {
+		routes = append(routes, peer.AllowedIPs...)
 	}
 
 	statusCB := func(code device.StatusCode) {
@@ -78,7 +87,7 @@ func Start(config string, bypass bool) (*Outer, error) {
 	}
 	util.RegisterDevice(dev, util.RoleOuter)
 	log.Debug(tag, "outer device up mtu=%d bypass=%v", mtu, bypass)
-	return &Outer{Dev: dev, Tnet: tnet, MTU: mtu, Addrs: setting.DeviceAddr}, nil
+	return &Outer{Dev: dev, Tnet: tnet, MTU: mtu, Addrs: setting.DeviceAddr, Routes: routes, tun: tun}, nil
 }
 
 func (o *Outer) Close() {

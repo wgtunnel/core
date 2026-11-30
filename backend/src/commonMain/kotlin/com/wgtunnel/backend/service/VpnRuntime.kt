@@ -4,7 +4,16 @@ import com.wgtunnel.backend.Tunnel
 import com.wgtunnel.parser.Config
 
 interface VpnRuntime {
-    suspend fun createTunInterface(tunnel: Tunnel, config: Config, fakeDns: Boolean)
+    /**
+     * [extraRoutes] are routed into the tunnel on top of [config]'s AllowedIPs: a multihop entry's
+     * AllowedIPs, which the native side sends straight through the entry.
+     */
+    suspend fun createTunInterface(
+        tunnel: Tunnel,
+        config: Config,
+        fakeDns: Boolean,
+        extraRoutes: List<String> = emptyList(),
+    )
 
     fun detachVpnTunnelFd(): Int?
 
