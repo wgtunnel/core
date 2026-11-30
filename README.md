@@ -1,16 +1,25 @@
+<div align="center">
+
+<img src="assets/logo.svg" alt="WG Tunnel logo" width="96" height="96" />
+
 # WG Tunnel Core
 
-The shared backend used by the [WG Tunnel](https://wgtunnel.com) apps: WireGuard / AmneziaWG
-config parsing, tunnel orchestration, tunnel recovery, DNS bootstrap, and native JNI.
+**The shared backend behind [WG Tunnel](https://github.com/wgtunnel/android) for Android and [WG Tunnel Desktop](https://github.com/wgtunnel/desktop).**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Maven Central](https://img.shields.io/maven-central/v/com.wgtunnel/backend.svg)](https://central.sonatype.com/search?q=g:com.wgtunnel)
+WireGuard and AmneziaWG config parsing, tunnel orchestration and recovery, DNS bootstrap and native JNI, published as Kotlin Multiplatform libraries.
+
+[![Maven Central](https://img.shields.io/maven-metadata/v?metadataUrl=https%3A%2F%2Frepo1.maven.org%2Fmaven2%2Fcom%2Fwgtunnel%2Fbackend%2Fmaven-metadata.xml&style=for-the-badge&label=Maven%20Central&labelColor=21272a&color=2a3136&logo=apachemaven&logoColor=white)](https://central.sonatype.com/search?q=g:com.wgtunnel)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2a3136?style=for-the-badge&labelColor=21272a&logo=opensourceinitiative&logoColor=white)](LICENSE)
+
+[Website](https://wgtunnel.com) · [Docs](https://wgtunnel.com/docs/getting-started/) · [Telegram](https://t.me/wgtunnel) · [Matrix](https://matrix.to/#/#wg-tunnel-space:matrix.org) · [Sponsor](https://github.com/sponsors/zaneschepke)
 
 <!-- TOP-SPONSORS-START -->
 **Sponsored by**
 
 <a href="https://getblancvpn.com"><img src="https://raw.githubusercontent.com/wgtunnel/sponsors/master/output/top/blancvpn.svg" alt="BlancVPN" height="64" /></a>
 <!-- TOP-SPONSORS-END -->
+
+</div>
 
 ## Modules
 
