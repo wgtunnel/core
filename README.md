@@ -8,8 +8,8 @@
 
 WireGuard and AmneziaWG config parsing, tunnel orchestration and recovery, DNS bootstrap and native JNI, published as Kotlin Multiplatform libraries.
 
-[![Maven Central](https://img.shields.io/maven-metadata/v?metadataUrl=https%3A%2F%2Frepo1.maven.org%2Fmaven2%2Fcom%2Fwgtunnel%2Fbackend%2Fmaven-metadata.xml&style=for-the-badge&label=Maven%20Central&labelColor=21272a&color=2a3136&logo=apachemaven&logoColor=white)](https://central.sonatype.com/search?q=g:com.wgtunnel)
-[![License: MIT](https://img.shields.io/badge/License-MIT-2a3136?style=for-the-badge&labelColor=21272a&logo=opensourceinitiative&logoColor=white)](LICENSE)
+[![Maven Central](https://img.shields.io/badge/dynamic/xml?url=https%3A%2F%2Frepo1.maven.org%2Fmaven2%2Fcom%2Fwgtunnel%2Fbackend%2Fmaven-metadata.xml&query=%2F%2Frelease&label=Maven%20Central&style=for-the-badge&labelColor=555&color=79C0FF&logo=apachemaven&logoColor=white)](https://central.sonatype.com/search?q=g:com.wgtunnel)
+[![License](https://img.shields.io/github/license/wgtunnel/core?style=for-the-badge&labelColor=555&color=F2C94C)](LICENSE)
 
 [Website](https://wgtunnel.com) · [Docs](https://wgtunnel.com/docs/getting-started/) · [Telegram](https://t.me/wgtunnel) · [Matrix](https://matrix.to/#/#wg-tunnel-space:matrix.org) · [Sponsor](https://github.com/sponsors/zaneschepke)
 
