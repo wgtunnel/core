@@ -3,12 +3,13 @@ package dns
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"strings"
 )
 
 // TunnelDNSConfig configures WrapperTUN DNS hijacking and split DNS
 // If JSON is empty, feature is off
-// Upstreams are expected to be pre-resolved
+// Upstreams are expected to be pre-resolved, unless UpstreamResolver is set
 // If localSuffixes is not empty registers local transport and split rules
 //
 // SplitMode controls suffix routing when LocalSuffixes is non-empty:
@@ -21,6 +22,10 @@ type TunnelDNSConfig struct {
 	LocalSuffixes    []string `json:"localSuffixes"`
 	Upstream         []string `json:"upstream"`
 	ServerName       string   `json:"serverName"`
+	// UpstreamResolver lists plain DNS servers (literal IPs, optional port)
+	// queried through the tunnel to resolve doh/dot upstream hostnames.
+	// Empty means upstreams are pre-resolved.
+	UpstreamResolver []string `json:"upstreamResolver"`
 	ForeignDNSPolicy string   `json:"foreignDnsPolicy"` // redirect | drop/block | allow
 	SplitMode        string   `json:"splitMode"`        // system | tunnel
 	// KillSwitchEnabled is a start-time snapshot used only on Android
@@ -58,6 +63,10 @@ func (c *TunnelDNSConfig) Validate() error {
 		return fmt.Errorf("dns config: defaultTransport is required")
 	default:
 		return fmt.Errorf("dns config: invalid defaultTransport %q", c.DefaultTransport)
+	}
+
+	if err := c.validateUpstreamResolver(); err != nil {
+		return err
 	}
 
 	switch c.DefaultTransport {
@@ -102,4 +111,37 @@ func requireUpstream(upstream []string) error {
 		}
 	}
 	return nil
+}
+
+func (c *TunnelDNSConfig) validateUpstreamResolver() error {
+	if len(c.UpstreamResolver) == 0 {
+		return nil
+	}
+	if c.DefaultTransport != "doh" && c.DefaultTransport != "dot" {
+		return fmt.Errorf("dns config: upstreamResolver requires doh or dot")
+	}
+	for i, r := range c.UpstreamResolver {
+		if _, err := ParseResolverAddr(r); err != nil {
+			return fmt.Errorf("dns config: upstreamResolver[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// ParseResolverAddr parses an upstream resolver entry: a literal IP with an
+// optional port ("10.0.0.1", "10.0.0.1:5353", "fd00::1", "[fd00::1]:53").
+// Hostnames are rejected, they would need a resolver of their own.
+func ParseResolverAddr(s string) (netip.AddrPort, error) {
+	s = strings.TrimSpace(s)
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		if ap.Port() == 0 {
+			return netip.AddrPort{}, fmt.Errorf("invalid port in %q", s)
+		}
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
+	}
+	a, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(s, "["), "]"))
+	if err != nil || a.Zone() != "" {
+		return netip.AddrPort{}, fmt.Errorf("%q is not an IP address", s)
+	}
+	return netip.AddrPortFrom(a.Unmap(), 53), nil
 }

@@ -61,6 +61,9 @@ func MaybeWrapTUNDial(base tun.Device, dnsConfigJSON string, dial DialContextFun
 	if cfg.DefaultTransport == "plain" {
 		passthrough = wrap.UpstreamIPs(cfg.Upstream)
 	}
+	// Our own lookups to the upstream resolver must not be hijacked back into
+	// the engine, that would loop through the transport it is resolving for.
+	passthrough = append(passthrough, upstreamResolverIPs(cfg)...)
 
 	ft, err := wrap.NewWrapperTUN(
 		base,
@@ -88,4 +91,14 @@ func needsLocal(cfg *dns.TunnelDNSConfig) bool {
 	}
 	// Inverse split always needs local
 	return strings.EqualFold(strings.TrimSpace(cfg.SplitMode), "tunnel")
+}
+
+func upstreamResolverIPs(cfg *dns.TunnelDNSConfig) []netip.Addr {
+	out := make([]netip.Addr, 0, len(cfg.UpstreamResolver))
+	for _, r := range cfg.UpstreamResolver {
+		if ap, err := dns.ParseResolverAddr(r); err == nil {
+			out = append(out, ap.Addr())
+		}
+	}
+	return out
 }

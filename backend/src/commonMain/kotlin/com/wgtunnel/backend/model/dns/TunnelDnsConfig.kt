@@ -16,12 +16,19 @@ data class TunnelDnsConfig(
     // How local suffixes are routed when not empty
     val splitMode: DnsSplitMode = DnsSplitMode.SYSTEM,
     val killSwitchEnabled: Boolean = false,
+    // Plain DNS servers (literal IPs) queried through the tunnel to resolve DoH/DoT upstream
+    // hostnames. When set, the upstream isn't resolved before the tunnel starts.
+    val upstreamResolver: List<String> = emptyList(),
 ) {
     fun needsResolve(): Boolean {
         if (defaultTransport == "local") return false
+        if (usesUpstreamResolver()) return false
         if (upstream.isEmpty()) return true
         return upstream.any { !isPreResolvedEntry(it) }
     }
+
+    fun usesUpstreamResolver(): Boolean =
+        upstreamResolver.isNotEmpty() && (defaultTransport == "doh" || defaultTransport == "dot")
 
     fun resolveHost(): String? {
         return upstream.firstOrNull()?.let { hostFromEntry(it) }
