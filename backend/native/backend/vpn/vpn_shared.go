@@ -16,6 +16,7 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	wireproxyawg "github.com/artem-russkikh/wireproxy-awg"
+	"github.com/wgtunnel/backend/bind"
 	"github.com/wgtunnel/backend/bootstrap/bypass"
 	"github.com/wgtunnel/backend/constants"
 	"github.com/wgtunnel/backend/dns/transport"
@@ -268,4 +269,10 @@ func version() *C.char {
 		}
 	}
 	return C.CString("unknown")
+}
+
+//export setPacketTtl
+func setPacketTtl(ttl int32) {
+	bind.SetPacketTTL(int(ttl))
+	log.Debug(tag, "Packet TTL set to %d", bind.PacketTTL())
 }

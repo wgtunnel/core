@@ -7,6 +7,7 @@
 extern void stopVpn(int handle);
 extern char *getVpnConfig(int handle);
 extern char *version(void);
+extern void setPacketTtl(int ttl);
 extern int startVpn(int handle, struct go_string ifname, int tun_fd,
                   struct go_string config, struct go_string dnsconfig,
                   struct go_string uapipath, struct go_string outerconfig);
@@ -269,6 +270,14 @@ Java_com_wgtunnel_backend_VpnBackend_version(JNIEnv *env, jclass c)
     ret = (*env)->NewStringUTF(env, v);
     free(v);
     return ret;
+}
+
+JNIEXPORT void JNICALL
+Java_com_wgtunnel_backend_VpnBackend_setPacketTtl(JNIEnv *env, jclass c, jint ttl)
+{
+    (void)env;
+    (void)c;
+    setPacketTtl((int)ttl);
 }
 
 JNIEXPORT jint JNICALL

@@ -18,4 +18,6 @@ internal object VpnBackend {
     external fun updateTunnelPeers(handle: Int, settings: String): Int
 
     external fun version(): String
+
+    external fun setPacketTtl(ttl: Int)
 }

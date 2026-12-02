@@ -15,7 +15,7 @@ const tag = "Bind"
 // NewBind marks every UDP socket with the tunnel bypass fwmark so handshake
 // and data packets are accepted by the kill switch.
 func NewBind(_ bool) conn.Bind {
-	return conn.NewStdNetBindWithControl(bypassControlFunc)
+	return conn.NewStdNetBindWithControl(withTTL(PacketTTL(), bypassControlFunc))
 }
 
 func bypassControlFunc(network, address string, c syscall.RawConn) error {

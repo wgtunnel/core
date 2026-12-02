@@ -840,6 +840,12 @@ class TunnelBackend(
         log.d { "DNS Bootstrap mode detail: ${UrlParse.redactCredentials(mode.toString())}" }
     }
 
+    override suspend fun setPacketTtl(ttl: Int?) {
+        val value = ttl?.takeIf { it in 1..255 } ?: 0
+        VpnBackend.setPacketTtl(value)
+        log.i { "Packet TTL set to ${if (value == 0) "system default" else value}" }
+    }
+
     override suspend fun stopAllActiveTunnels() = tunnelMutex.withLock {
         val vpnIds =
             _status.value.activeTunnels

@@ -18,10 +18,11 @@ import (
 // NewBind protects the socket via VpnService.protect when bypass is set, so
 // its traffic doesn't loop back into the tunnel, otherwise it's a plain bind.
 func NewBind(bypass bool) conn.Bind {
+	ttl := PacketTTL()
 	if bypass {
-		return conn.NewStdNetBindWithControl(protectControlFunc)
+		return conn.NewStdNetBindWithControl(withTTL(ttl, protectControlFunc))
 	}
-	return conn.NewStdNetBind()
+	return conn.NewStdNetBindWithControl(withTTL(ttl))
 }
 
 func protectControlFunc(network, address string, c syscall.RawConn) error {

@@ -36,6 +36,12 @@ interface Backend {
 
     suspend fun setBootstrapDnsMode(mode: DnsBoostrapMode)
 
+    /**
+     * TTL (IPv4) and hop limit (IPv6) for the tunnel's outgoing packets, 1-255. Null keeps the
+     * system default. Applies on tunnel start.
+     */
+    suspend fun setPacketTtl(ttl: Int?)
+
     suspend fun stopAllActiveTunnels(): Result<Unit>
 
     suspend fun bounceTunnelDevice(tunnelId: Int, withFreshResolution: Boolean): Boolean
