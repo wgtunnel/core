@@ -13,6 +13,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/wgtunnel/backend/dns/transport"
+	"github.com/wgtunnel/backend/log"
 )
 
 // maxIdleConnsPerServer caps how many idle TLS connections are kept warm per
@@ -176,6 +177,7 @@ func (t *Transport) exchangePooled(ctx context.Context, msg *dns.Msg, server str
 		if !reused || ctx.Err() != nil {
 			return nil, err
 		}
+		log.Debug("DoT", "reused connection failed, retrying on a new one: %v", err)
 		t.discardIdle(server)
 		fresh, dialErr := t.dialConn(ctx, server)
 		if dialErr != nil {

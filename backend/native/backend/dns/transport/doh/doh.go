@@ -8,12 +8,23 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
 	"github.com/wgtunnel/backend/dns/transport"
+	"github.com/wgtunnel/backend/log"
 )
+
+// idleConnTimeout closes idle connections before servers usually drop them
+// so a lookup rarely lands on one the server closed.
+const idleConnTimeout = 20 * time.Second
+
+// reusedReplyTimeout bounds the wait on a reused connection that died silently,
+// so a fresh connection still fits in the attempt.
+const reusedReplyTimeout = 2 * time.Second
 
 type Transport struct {
 	URLs        []string // full URLs, should be pre-resolved
@@ -51,6 +62,7 @@ func (t *Transport) httpClient() *http.Client {
 			MinVersion: tls.VersionTLS12,
 		},
 		ForceAttemptHTTP2: true,
+		IdleConnTimeout:   idleConnTimeout,
 	}
 	if t.DialContext != nil {
 		tr.DialContext = t.DialContext
@@ -89,8 +101,33 @@ func (t *Transport) Exchange(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 	return nil, lastErr
 }
 
+// exchangeOne gives a reused connection reusedReplyTimeout to answer. HTTP/2 keeps
+// a connection that stops answering, so it is closed here and the query retried once.
 func (t *Transport) exchangeOne(ctx context.Context, wire []byte, rawURL string) (*dns.Msg, error) {
+	var conn atomic.Pointer[net.Conn]
+	var reused atomic.Bool
+	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+		conn.Store(&info.Conn)
+		reused.Store(info.Reused)
+	}}
+	reusedCtx, cancel := context.WithCancel(httptrace.WithClientTrace(ctx, trace))
+	timer := time.AfterFunc(reusedReplyTimeout, func() {
+		if reused.Load() {
+			cancel()
+		}
+	})
+	out, err := t.post(reusedCtx, wire, rawURL)
+	timer.Stop()
+	cancel()
+	if err == nil || !reused.Load() || ctx.Err() != nil {
+		return out, err
+	}
+	log.Debug("DoH", "reused connection failed, retrying on a new one: %v", err)
+	_ = (*conn.Load()).Close()
+	return t.post(ctx, wire, rawURL)
+}
 
+func (t *Transport) post(ctx context.Context, wire []byte, rawURL string) (*dns.Msg, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(wire))
 	if err != nil {
 		return nil, fmt.Errorf("doh: request %s: %w", transport.RedactCredentials(rawURL), err)
