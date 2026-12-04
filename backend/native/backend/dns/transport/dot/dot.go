@@ -195,7 +195,7 @@ func (t *Transport) exchangePooled(ctx context.Context, msg *dns.Msg, server str
 // still active. A read can succeed and the context can end immediately
 // afterward. That answer is still valid.
 func (t *Transport) finishConn(ctx context.Context, server string, conn *dns.Conn, msg *dns.Msg, keepalive time.Duration) (*dns.Msg, error) {
-	t.markAnswered(server, keepalive)
+	t.markAnswered(server)
 	if ctx.Err() != nil {
 		_ = conn.Close()
 		return msg, nil
@@ -281,7 +281,11 @@ func takeKeepalive(resp *dns.Msg, addedOpt bool) time.Duration {
 	kept := opt.Option[:0]
 	for _, o := range opt.Option {
 		if k, ok := o.(*dns.EDNS0_TCP_KEEPALIVE); ok {
-			timeout = time.Duration(k.Timeout) * 100 * time.Millisecond
+			// Some servers (ControlD) echo the option without a value, which parses
+			// as 0. Treat 0 as unknown, an actual early close is caught by isAlive.
+			if k.Timeout > 0 {
+				timeout = time.Duration(k.Timeout) * 100 * time.Millisecond
+			}
 			continue
 		}
 		kept = append(kept, o)
@@ -345,7 +349,7 @@ func (t *Transport) ping(c *idleConn) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), reusedReplyTimeout)
 	defer cancel()
 	_, keepalive, err := t.exchangeOnConn(ctx, c.conn, m, reusedReplyTimeout)
-	if err != nil || keepalive == 0 {
+	if err != nil {
 		return false
 	}
 	c.lastUsed = time.Now()
@@ -433,16 +437,11 @@ func (t *Transport) releaseConn(server string, conn *dns.Conn, keepalive time.Du
 	}
 }
 
-// markAnswered records that server just answered and starts the warmer. A server
-// that advertised a keepalive of zero wants connections closed, so it is not warmed.
-func (t *Transport) markAnswered(server string, keepalive time.Duration) {
+// markAnswered records that server just answered and starts the warmer.
+func (t *Transport) markAnswered(server string) {
 	t.poolMu.Lock()
 	defer t.poolMu.Unlock()
 	if t.closed {
-		return
-	}
-	if keepalive == 0 {
-		delete(t.lastOK, server)
 		return
 	}
 	t.lastOK[server] = time.Now()
