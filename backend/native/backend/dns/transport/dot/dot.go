@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -38,7 +39,7 @@ const warmWindow = 30 * time.Second
 
 // pingLead is how long before the server's idle close a keepalive
 // query is sent.
-const pingLead = 2 * time.Second
+const pingLead = 3 * time.Second
 
 // minPingLifetime is the shortest idle close that is kept open with
 // queries. Servers closing faster than this would need near constant traffic.
@@ -74,6 +75,7 @@ type Transport struct {
 	lastOK   map[string]time.Time      // server -> last answer, for warming
 	lastWarm map[string]time.Time      // server -> last background dial
 	lifetime map[string]time.Duration  // server -> shortest observed idle close
+	inFlight map[string]int            // server -> lookups holding or dialing a connection
 	warming  bool
 	closed   bool
 	closedCh chan struct{}
@@ -88,6 +90,7 @@ func New(servers []string, serverName string) *Transport {
 		lastOK:     make(map[string]time.Time),
 		lastWarm:   make(map[string]time.Time),
 		lifetime:   make(map[string]time.Duration),
+		inFlight:   make(map[string]int),
 		closedCh:   make(chan struct{}),
 		sessions:   tls.NewLRUClientSessionCache(0),
 	}
@@ -147,6 +150,14 @@ func (t *Transport) Exchange(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 // exchangePooled reuses a warm TLS connection to server when one is idle in the
 // pool, avoiding a fresh TCP+TLS handshake on every query.
 func (t *Transport) exchangePooled(ctx context.Context, msg *dns.Msg, server string) (*dns.Msg, error) {
+	t.poolMu.Lock()
+	t.inFlight[server]++
+	t.poolMu.Unlock()
+	defer func() {
+		t.poolMu.Lock()
+		t.inFlight[server]--
+		t.poolMu.Unlock()
+	}()
 	conn, reused, err := t.checkoutConn(ctx, server)
 	if err != nil {
 		return nil, err
@@ -442,7 +453,7 @@ func (t *Transport) markAnswered(server string, keepalive time.Duration) {
 }
 
 // warm keeps one live idle connection per recently answering server until
-// warmWindow passes without an answer.
+// warmWindow passes without an answer, then closes its idle connections.
 func (t *Transport) warm() {
 	ticker := time.NewTicker(warmInterval)
 	defer ticker.Stop()
@@ -453,20 +464,27 @@ func (t *Transport) warm() {
 		case <-ticker.C:
 		}
 		t.poolMu.Lock()
-		var servers []string
+		var servers, cold []string
 		for server, at := range t.lastOK {
 			if time.Since(at) < warmWindow {
 				servers = append(servers, server)
 			} else {
 				delete(t.lastOK, server)
+				cold = append(cold, server)
 			}
 		}
-		if len(servers) == 0 {
+		done := len(servers) == 0
+		if done {
 			t.warming = false
-			t.poolMu.Unlock()
-			return
 		}
 		t.poolMu.Unlock()
+		// Idle connections left open can still carry server TCP keepalives that wake the radio
+		for _, server := range cold {
+			t.discardIdle(server)
+		}
+		if done {
+			return
+		}
 		for _, server := range servers {
 			t.warmServer(server)
 		}
@@ -481,7 +499,7 @@ func (t *Transport) warmServer(server string) {
 	lifetime := t.lifetime[server]
 	t.poolMu.Unlock()
 	pool := t.poolFor(server)
-	live := 0
+	var idle []*idleConn
 	for n := len(pool); n > 0; n-- {
 		var c *idleConn
 		select {
@@ -491,25 +509,43 @@ func (t *Transport) warmServer(server string) {
 		if c == nil {
 			break
 		}
+		// A closed pool delivers nil forever. Checked ones are closed by putIdle.
 		if c.conn == nil {
-			return
+			break
 		}
+		idle = append(idle, c)
+	}
+	var live atomic.Int32
+	var wg sync.WaitGroup
+	for _, c := range idle {
 		if !t.usable(server, c) {
 			_ = c.conn.Close()
 			continue
 		}
-		if lifetime >= minPingLifetime && time.Since(c.lastUsed) >= lifetime-pingLead && !t.ping(c) {
-			_ = c.conn.Close()
+		if lifetime < minPingLifetime || time.Since(c.lastUsed) < lifetime-pingLead {
+			live.Add(1)
+			t.putIdle(server, c)
 			continue
 		}
-		live++
-		t.putIdle(server, c)
+		// In parallel, so the last connection's query isn't delayed past the close
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !t.ping(c) {
+				_ = c.conn.Close()
+				return
+			}
+			live.Add(1)
+			t.putIdle(server, c)
+		}()
 	}
-	if live > 0 {
+	wg.Wait()
+	if live.Load() > 0 {
 		return
 	}
 	t.poolMu.Lock()
-	if t.closed || time.Since(t.lastWarm[server]) < warmDialGap {
+	// Lookups in flight return their connections to the pool when they finish
+	if t.closed || t.inFlight[server] > 0 || time.Since(t.lastWarm[server]) < warmDialGap {
 		t.poolMu.Unlock()
 		return
 	}
