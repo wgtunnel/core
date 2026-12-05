@@ -1,7 +1,9 @@
 package com.wgtunnel.backend.model
 
 import com.wgtunnel.backend.model.dns.TunnelDnsConfig
-import com.wgtunnel.backend.util.DnsHostUtils
+import inet.ipaddr.AddressStringParameters
+import inet.ipaddr.IPAddressString
+import inet.ipaddr.IPAddressStringParameters
 
 data class ProxyConfig(val socks5: Socks5? = null, val http: Http? = null) {
 
@@ -52,10 +54,31 @@ fun String.parseProxyBindAddress(): Pair<String, Int>? {
     return host to (port ?: return null)
 }
 
-// only allow valid proxy bind addresses optionally with a %<zone> scope id for link-local addresses
+// Only literal IPs Go can listen on, optionally with a %<zone> for link-local addresses.
 // Port 1024-65535 since lower ports are privileged.
 fun String.isValidProxyBindAddress(minPort: Int = 1024): Boolean {
     val (host, port) = parseProxyBindAddress() ?: return false
     if (port !in minPort..65535) return false
-    return DnsHostUtils.isIpAddress(host)
+    if (host != host.trim()) return false
+    return IPAddressString(host, STRICT_IP_LITERAL).address != null
 }
+
+// Rejects lenient forms that Go can't bind
+private val STRICT_IP_LITERAL =
+    IPAddressStringParameters.Builder()
+        .allowEmpty(false)
+        .allowAll(false)
+        .allowSingleSegment(false)
+        .allowMask(false)
+        .allowPrefix(false)
+        .allowWildcardedSeparator(false)
+        .setRangeOptions(AddressStringParameters.RangeParameters.NO_RANGE)
+        .iPv4AddressParametersBuilder
+        .allow_inet_aton(false)
+        .allowLeadingZeros(false)
+        .allowBinary(false)
+        .parentBuilder
+        .iPv6AddressParametersBuilder
+        .allowBinary(false)
+        .parentBuilder
+        .toParams()
