@@ -59,7 +59,8 @@ data class PeerSection(
 
         presharedKey?.let {
             if (!NetworkUtils.isValidBase64(it)) {
-                throw ConfigParseException(ErrorType.INVALID_BASE64_KEY, "$prefix.PresharedKey", it)
+                // The value is left out of the message, it is a secret
+                throw ConfigParseException(ErrorType.INVALID_BASE64_KEY, "$prefix.PresharedKey")
             }
         }
 

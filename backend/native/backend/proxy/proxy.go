@@ -68,6 +68,7 @@ func startProxy(handle int32, ifName string, config string, uapiPath string, byp
 		}
 	}()
 	hop.AdjustInnerMTU(conf.Device, outer)
+	log.Debug(tag, "mode=proxy %s", util.ConfigSummary(conf, config, outer != nil))
 
 	setting, err := wireproxyawg.CreateIPCRequest(conf.Device, false)
 	if err != nil {

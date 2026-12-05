@@ -582,13 +582,13 @@ func (r *darwinRouter) protectPeerEndpoints(newC *router.Config) error {
 		}
 		if gw != "" {
 			if err := r.addHostRoute(p.Addr(), gw); err != nil {
-				log.Debug(tag, "protect peer %v via %s: %v", p.Addr(), gw, err)
+				log.Debug(tag, "protect peer %s via %s: %v", log.RedactIP(p.Addr()), gw, err)
 			}
 			continue
 		}
 		if r.physicalName != "" {
 			if err := r.route("add", p, r.physicalName, true); err != nil {
-				log.Debug(tag, "protect peer %v ifscope %s: %v", p, r.physicalName, err)
+				log.Debug(tag, "protect peer %s ifscope %s: %v", log.RedactIP(p.Addr()), r.physicalName, err)
 			}
 		}
 	}
@@ -682,10 +682,10 @@ func (r *darwinRouter) reprotectPeerEndpoints() {
 		}
 		_ = r.deleteHostRoute(addr)
 		if err := r.addHostRoute(addr, gw); err != nil {
-			log.Error(tag, "re-protect peer %v via %s: %v", addr, gw, err)
+			log.Error(tag, "re-protect peer %s via %s: %v", log.RedactIP(addr), gw, err)
 			continue
 		}
-		log.Debug(tag, "re-protected peer %v via %s", addr, gw)
+		log.Debug(tag, "re-protected peer %s via %s", log.RedactIP(addr), gw)
 	}
 	r.reconcileRoutes()
 	r.syncScopedDefaults(r.prevConfig)

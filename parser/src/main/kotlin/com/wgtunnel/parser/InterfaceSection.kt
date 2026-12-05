@@ -90,11 +90,8 @@ data class InterfaceSection(
         if (privateKey.isBlank())
             throw ConfigParseException(ErrorType.MISSING_REQUIRED_FIELD, "Interface.PrivateKey")
         if (!NetworkUtils.isValidBase64(privateKey))
-            throw ConfigParseException(
-                ErrorType.INVALID_BASE64_KEY,
-                "Interface.PrivateKey",
-                privateKey,
-            )
+            // The value is left out of the message, it is a secret
+            throw ConfigParseException(ErrorType.INVALID_BASE64_KEY, "Interface.PrivateKey")
 
         listenPort?.let {
             if (it !in 0..65535)

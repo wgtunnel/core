@@ -103,3 +103,19 @@ func requireUpstream(upstream []string) error {
 	}
 	return nil
 }
+
+// Summary describes the DNS setup without upstreams, server names or suffixes.
+func (c *TunnelDNSConfig) Summary() string {
+	split := "none"
+	if len(c.LocalSuffixes) > 0 || strings.EqualFold(strings.TrimSpace(c.SplitMode), "tunnel") {
+		split = c.SplitMode
+		if split == "" {
+			split = "system"
+		}
+	}
+	return fmt.Sprintf(
+		"tunnel dns: transport=%s upstreams=%d serverName=%t split=%s suffixes=%d foreignPolicy=%s fakeDnsV6=%t killSwitch=%t",
+		c.DefaultTransport, len(c.Upstream), c.ServerName != "", split, len(c.LocalSuffixes),
+		c.ForeignDNSPolicy, c.FakeDNSV6 != "", c.KillSwitchEnabled,
+	)
+}

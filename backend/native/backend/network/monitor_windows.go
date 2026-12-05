@@ -197,8 +197,8 @@ func (m *windowsMonitor) refresh() {
 		m.mu.Unlock()
 		return
 	}
-	log.Debug(tag, "underlay changed: %s ifIndex=%d type=%d to %s ifIndex=%d type=%d ssid=%s",
-		prev.InterfaceName, prev.IfIndex, prev.Type, info.InterfaceName, info.IfIndex, info.Type, info.SSID)
+	log.Debug(tag, "underlay changed: %s ifIndex=%d type=%d to %s ifIndex=%d type=%d ssid=%t",
+		prev.InterfaceName, prev.IfIndex, prev.Type, info.InterfaceName, info.IfIndex, info.Type, info.SSID != "")
 
 	m.current = info
 	listeners := append([]func(NetworkInfo){}, m.listeners...)

@@ -341,7 +341,7 @@ func parseToRouterConfig(conf *wireproxyawg.Configuration, listenPort uint16) (*
 
 		host, _, err := net.SplitHostPort(*peer.Endpoint)
 		if err != nil {
-			log.Debug(tag, "Skipping peer endpoint %q: %v", *peer.Endpoint, err)
+			log.Debug(tag, "Skipping peer endpoint %s: %v", log.RedactEndpoint(*peer.Endpoint), err)
 			continue
 		}
 		// Hostname, we resolve later
@@ -351,7 +351,7 @@ func parseToRouterConfig(conf *wireproxyawg.Configuration, listenPort uint16) (*
 
 		epPrefix, _, err := wireproxyawg.ParsePeerEndpoint(*peer.Endpoint)
 		if err != nil {
-			log.Debug(tag, "Skipping peer endpoint %q: %v", *peer.Endpoint, err)
+			log.Debug(tag, "Skipping peer endpoint %s: %v", log.RedactEndpoint(*peer.Endpoint), err)
 			continue
 		}
 		// Private endpoints too as one behind the gateway on another LAN loops into the

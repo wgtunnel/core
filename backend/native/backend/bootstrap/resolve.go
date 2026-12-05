@@ -23,11 +23,11 @@ const tag = "Bootstrap"
 // Resolve runs a one-shot Ipv4 and IPv6 lookup using options
 func Resolve(ctx context.Context, host string, opts Options) (v4, v6 []netip.Addr, err error) {
 	opts = opts.withDefaults()
-	log.Debug(tag, "lookup host=%s protocol=%s upstream=%s", host, opts.Protocol, transport.RedactCredentials(opts.ResolvedUpstream))
+	log.Debug(tag, "lookup host=%s protocol=%s", log.RedactName(host), opts.Protocol)
 
 	tr, err := newTransport(opts)
 	if err != nil {
-		log.Error(tag, "transport host=%s protocol=%s: %v", host, opts.Protocol, err)
+		log.Error(tag, "transport host=%s protocol=%s: %v", log.RedactName(host), opts.Protocol, err)
 		return nil, nil, err
 	}
 	defer tr.Close()
@@ -52,10 +52,10 @@ func Resolve(ctx context.Context, host string, opts Options) (v4, v6 []netip.Add
 	}
 
 	if len(v4) == 0 && len(v6) == 0 {
-		log.Error(tag, "no addresses for %s protocol=%s: %v", host, opts.Protocol, err)
-		return nil, nil, fmt.Errorf("no addresses for %s: %v", host, err)
+		log.Error(tag, "no addresses for %s protocol=%s: %v", log.RedactName(host), opts.Protocol, err)
+		return nil, nil, fmt.Errorf("no addresses for %s: %v", log.RedactName(host), err)
 	}
-	log.Debug(tag, "lookup host=%s protocol=%s → v4=%s v6=%s", host, opts.Protocol, joinAddrs(v4), joinAddrs(v6))
+	log.Debug(tag, "lookup host=%s protocol=%s → v4=%d v6=%d", log.RedactName(host), opts.Protocol, len(v4), len(v6))
 	return v4, v6, nil
 }
 

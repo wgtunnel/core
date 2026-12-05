@@ -10,6 +10,7 @@ import (
 	"github.com/wgtunnel/backend/bootstrap/bypass"
 	"github.com/wgtunnel/backend/dns/transport"
 	platform "github.com/wgtunnel/backend/dns/transport/local"
+	"github.com/wgtunnel/backend/log"
 	"github.com/wgtunnel/backend/tunwrap/dns"
 	wrap "github.com/wgtunnel/backend/tunwrap/tun"
 )
@@ -27,6 +28,7 @@ func MaybeWrapTUN(base tun.Device, dnsConfigJSON string, routes []netip.Prefix) 
 // upstream queries go through WG (netstack) or the tunnel-bound OS dialer.
 func MaybeWrapTUNDial(base tun.Device, dnsConfigJSON string, dial DialContextFunc) (tun.Device, error) {
 	if strings.TrimSpace(dnsConfigJSON) == "" {
+		log.Debug("TunnelDNS", "tunnel dns: off")
 		return base, nil
 	}
 	cfg, err := dns.ParseTunnelDNSConfig(dnsConfigJSON)
@@ -37,6 +39,7 @@ func MaybeWrapTUNDial(base tun.Device, dnsConfigJSON string, dial DialContextFun
 	if cfg == nil {
 		return base, nil
 	}
+	log.Debug("TunnelDNS", "%s", cfg.Summary())
 
 	var local transport.Transport
 	if needsLocal(cfg) {
