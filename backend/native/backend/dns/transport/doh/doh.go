@@ -22,8 +22,8 @@ import (
 // so a lookup rarely lands on one the server closed.
 const idleConnTimeout = 20 * time.Second
 
-// reusedReplyTimeout bounds the wait on a reused connection that died silently,
-// so a fresh connection still fits in the attempt.
+// reusedReplyTimeout is the shortest wait on a reused connection that died silently,
+// so a fresh connection still fits in the attempt. Slow links wait longer, see RTT.
 const reusedReplyTimeout = 2 * time.Second
 
 type Transport struct {
@@ -34,6 +34,7 @@ type Transport struct {
 
 	mu     sync.Mutex
 	client *http.Client
+	rtt    transport.RTT
 }
 
 func New(rawURLs []string, serverName string) *Transport {
@@ -101,17 +102,26 @@ func (t *Transport) Exchange(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 	return nil, lastErr
 }
 
-// exchangeOne gives a reused connection reusedReplyTimeout to answer. HTTP/2 keeps
+// exchangeOne gives a reused connection the stall timeout to answer. HTTP/2 keeps
 // a connection that stops answering, so it is closed here and the query retried once.
 func (t *Transport) exchangeOne(ctx context.Context, wire []byte, rawURL string) (*dns.Msg, error) {
 	var conn atomic.Pointer[net.Conn]
 	var reused atomic.Bool
-	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-		conn.Store(&info.Conn)
-		reused.Store(info.Reused)
-	}}
+	var wrote atomic.Int64
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			conn.Store(&info.Conn)
+			reused.Store(info.Reused)
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) { wrote.Store(time.Now().UnixNano()) },
+		GotFirstResponseByte: func() {
+			if w := wrote.Load(); w != 0 {
+				t.rtt.Observe(time.Duration(time.Now().UnixNano() - w))
+			}
+		},
+	}
 	reusedCtx, cancel := context.WithCancel(httptrace.WithClientTrace(ctx, trace))
-	timer := time.AfterFunc(reusedReplyTimeout, func() {
+	timer := time.AfterFunc(t.rtt.StallTimeout(reusedReplyTimeout), func() {
 		if reused.Load() {
 			cancel()
 		}

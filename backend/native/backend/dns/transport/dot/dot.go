@@ -28,8 +28,8 @@ const maxPooledIdle = 30 * time.Second
 // keepalive runs out, so a query doesn't race the server's close.
 const keepaliveMargin = 500 * time.Millisecond
 
-// reusedReplyTimeout bounds the wait on a reused connection that was silently
-// dropped, so a fresh dial still fits in the attempt.
+// reusedReplyTimeout is the shortest wait on a reused connection that was silently
+// dropped, so a fresh dial still fits in the attempt. Slow links wait longer, see RTT.
 const reusedReplyTimeout = 2 * time.Second
 
 // aliveProbe is how long isAlive waits for a pending EOF or reset.
@@ -77,6 +77,7 @@ type Transport struct {
 	lastWarm map[string]time.Time      // server -> last background dial
 	lifetime map[string]time.Duration  // server -> shortest observed idle close
 	inFlight map[string]int            // server -> lookups holding or dialing a connection
+	rtt      transport.RTT
 	warming  bool
 	closed   bool
 	closedCh chan struct{}
@@ -166,7 +167,7 @@ func (t *Transport) exchangePooled(ctx context.Context, msg *dns.Msg, server str
 
 	limit := t.Timeout
 	if reused {
-		limit = reusedReplyTimeout
+		limit = t.rtt.StallTimeout(reusedReplyTimeout)
 	}
 	m, keepalive, err := t.exchangeOnConn(ctx, conn, msg, limit)
 	if err != nil {
@@ -235,6 +236,7 @@ func (t *Transport) exchangeOnConn(ctx context.Context, conn *dns.Conn, msg *dns
 		}
 	}()
 
+	start := time.Now()
 	writeErr := conn.WriteMsg(query)
 	var resp *dns.Msg
 	var readErr error
@@ -249,6 +251,7 @@ func (t *Transport) exchangeOnConn(ctx context.Context, conn *dns.Conn, msg *dns
 	if readErr != nil {
 		return nil, -1, readErr
 	}
+	t.rtt.Observe(time.Since(start))
 	return resp, takeKeepalive(resp, addedOpt), nil
 }
 
@@ -348,9 +351,10 @@ func (t *Transport) usable(server string, c *idleConn) bool {
 func (t *Transport) ping(c *idleConn) bool {
 	m := new(dns.Msg)
 	m.SetQuestion(".", dns.TypeSOA)
-	ctx, cancel := context.WithTimeout(context.Background(), reusedReplyTimeout)
+	limit := t.rtt.StallTimeout(reusedReplyTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
-	_, keepalive, err := t.exchangeOnConn(ctx, c.conn, m, reusedReplyTimeout)
+	_, keepalive, err := t.exchangeOnConn(ctx, c.conn, m, limit)
 	if err != nil {
 		return false
 	}

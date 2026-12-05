@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/miekg/dns"
@@ -35,4 +36,33 @@ func PerAttemptContext(ctx context.Context, remainingAttempts int) (context.Cont
 type LocalTransport interface {
 	Transport
 	SetNetworkHandleFunc(fn func() int64)
+}
+
+// RTT is a smoothed round trip time of answered queries, so stall detection
+// scales with the link instead of cutting off slow but healthy connections.
+type RTT struct {
+	mu   sync.Mutex
+	srtt time.Duration
+}
+
+// Observe records one answered query, weighted 1/8 like TCP's SRTT.
+func (r *RTT) Observe(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	r.mu.Lock()
+	if r.srtt == 0 {
+		r.srtt = d
+	} else {
+		r.srtt += (d - r.srtt) / 8
+	}
+	r.mu.Unlock()
+}
+
+// StallTimeout is how long a reused connection may go without replying before
+// it's treated as dead: 3x the smoothed RTT, never below floor.
+func (r *RTT) StallTimeout(floor time.Duration) time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return max(floor, 3*r.srtt)
 }
