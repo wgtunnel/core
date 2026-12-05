@@ -8,6 +8,7 @@ import (
 	"github.com/wgtunnel/backend/dns/transport/doh"
 	"github.com/wgtunnel/backend/dns/transport/dot"
 	"github.com/wgtunnel/backend/dns/transport/plain"
+	"github.com/wgtunnel/backend/dns/transport/resolve"
 	"github.com/wgtunnel/backend/log"
 	"github.com/wgtunnel/backend/tunwrap/dns"
 )
@@ -37,14 +38,18 @@ func Setup(cfg *dns.TunnelDNSConfig, local transport.Transport, dial DialContext
 
 	// Tunnel/encrypted transport tag, may equal "local" for all local mode.
 	tunnelTransport := cfg.DefaultTransport
+	upstreamDial, err := upstreamDialer(cfg, dial, pathMTU)
+	if err != nil {
+		return nil, err
+	}
 	switch cfg.DefaultTransport {
 	case "doh":
 		t := doh.New(cfg.Upstream, cfg.ServerName)
-		t.DialContext = dial
+		t.DialContext = upstreamDial
 		eng.RegisterTransport("doh", t)
 	case "dot":
 		t := dot.New(cfg.Upstream, cfg.ServerName)
-		t.DialContext = dial
+		t.DialContext = upstreamDial
 		eng.RegisterTransport("dot", t)
 	case "plain":
 		t := plain.New(cfg.Upstream, "udp")
@@ -93,4 +98,25 @@ func isSplitTunnelMode(cfg *dns.TunnelDNSConfig) bool {
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(cfg.SplitMode), "tunnel")
+}
+
+// upstreamDialer returns dial, or when cfg.UpstreamResolver is set, a dialer
+// that resolves upstream hostnames by plain DNS to those servers over dial.
+func upstreamDialer(cfg *dns.TunnelDNSConfig, dial DialContextFunc, pathMTU int) (DialContextFunc, error) {
+	if len(cfg.UpstreamResolver) == 0 {
+		return dial, nil
+	}
+	servers := make([]string, 0, len(cfg.UpstreamResolver))
+	for _, r := range cfg.UpstreamResolver {
+		ap, err := dns.ParseResolverAddr(r)
+		if err != nil {
+			return nil, err
+		}
+		servers = append(servers, ap.String())
+	}
+	resolver := plain.New(servers, "udp")
+	resolver.UDPSize = plain.EDNSSizeForMTU(pathMTU)
+	resolver.DialContext = dial
+	log.Debug("DnsSetup", "upstream hostnames resolved via %d plain server(s)", len(servers))
+	return resolve.NewDialer(resolver, resolve.DialFunc(dial), true).DialContext, nil
 }
