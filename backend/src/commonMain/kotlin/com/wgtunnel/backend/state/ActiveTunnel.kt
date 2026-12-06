@@ -15,6 +15,8 @@ data class ActiveTunnel(
     val lastHealthChangeMs: Long = 0L,
     val interfaceName: String? = null,
     val activeConfig: ActiveConfig? = null,
+    /** A multihop entry device's live config and stats, polled with [activeConfig]. */
+    val outerActiveConfig: ActiveConfig? = null,
     val uptime: Long? = null,
     val recoveryAttempts: Int = 0,
     val lastRecoveryAttemptMs: Long = 0L,

@@ -148,6 +148,13 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
         return raw?.let { ActiveConfig.parseFromIpc(it) }
     }
 
+    override suspend fun updateOuterPeers(handle: Int, outer: Config, peers: List<PeerSection>) {
+        VpnBackend.updateOuterPeers(handle, outer.copy(peers = peers).asQuickString())
+    }
+
+    override suspend fun getOuterActiveConfig(handle: Int): ActiveConfig? =
+        VpnBackend.getOuterConfig(handle)?.let { ActiveConfig.parseFromIpc(it) }
+
     override suspend fun stop(handle: Int, mode: BackendMode) {
         when (mode) {
             is BackendMode.Proxy.Standard -> ProxyBackend.turnProxyTunnelOff(handle)

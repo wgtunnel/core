@@ -13,6 +13,15 @@ interface Tunnel {
         get() = false
 
     val ipStrategy: IpStrategy
+
+    /** A multihop entry tunnel's own IP strategy, for its peers. Defaults to [ipStrategy]. */
+    val entryIpStrategy: IpStrategy
+        get() = ipStrategy
+
+    /** Whether a multihop entry tunnel's own dynamic DNS recovery is on. */
+    val entryDynamicDnsRecovery: Boolean
+        get() = false
+
     val features: Set<Feature>
 
     fun updateState(state: State)

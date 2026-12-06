@@ -15,7 +15,10 @@ internal class ActiveConfigMonitor(
     interface Host {
         suspend fun getActiveConfig(): ActiveConfig?
 
-        fun updateActiveConfig(config: ActiveConfig?)
+        /** The multihop entry device's config, null without an entry hop. */
+        suspend fun getOuterActiveConfig(): ActiveConfig?
+
+        fun updateActiveConfig(config: ActiveConfig?, outer: ActiveConfig?)
 
         fun isEnabled(): Boolean
 
@@ -65,7 +68,7 @@ internal class ActiveConfigMonitor(
                 continue
             }
             consecutiveMisses = 0
-            host.updateActiveConfig(config)
+            host.updateActiveConfig(config, host.getOuterActiveConfig())
             delay(nowInterval)
         }
     }

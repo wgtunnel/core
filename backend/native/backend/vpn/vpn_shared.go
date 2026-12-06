@@ -167,7 +167,7 @@ func startVpnDevice(
 	tunnelMu.Lock()
 	tunnelHandles[tunHandle] = TunnelHandle{device: tunDevice, uapi: uapi}
 	tunnelMu.Unlock()
-	hop.Attach(tunHandle, outer)
+	hop.Attach(tunHandle, outer, tunDevice)
 	outerAttached = true
 	return 0
 }
@@ -248,6 +248,25 @@ func getVpnConfig(handle int32) *C.char {
 		return nil
 	}
 	return C.CString(settings)
+}
+
+//export getOuterConfig
+func getOuterConfig(handle int32) *C.char {
+	settings, ok := hop.AttachedConfig(handle)
+	if !ok {
+		return nil
+	}
+	return C.CString(settings)
+}
+
+//export updateOuterPeers
+func updateOuterPeers(handle int32, settings string) int32 {
+	if err := hop.UpdateAttachedPeers(handle, settings); err != nil {
+		log.Error(tag, "entry hop peer update: %v", err)
+		return -1
+	}
+	log.Debug(tag, "Entry hop peers updated for handle %d", handle)
+	return 0
 }
 
 //export version

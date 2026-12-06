@@ -1,9 +1,12 @@
 package hop
 
 import (
+	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
@@ -32,6 +35,8 @@ type Outer struct {
 	// Routes are the entry peers' AllowedIPs.
 	Routes []netip.Prefix
 	tun    *outerTUN
+	// The exit device carried by this hop, set by Attach
+	inner *device.Device
 }
 
 var (
@@ -131,10 +136,11 @@ func AdjustInnerMTU(inner *wireproxyawg.DeviceConfig, outer *Outer) {
 	}
 }
 
-func Attach(handle int32, o *Outer) {
+func Attach(handle int32, o *Outer, inner *device.Device) {
 	if o == nil {
 		return
 	}
+	o.inner = inner
 	attachMu.Lock()
 	defer attachMu.Unlock()
 	if old, ok := byHandle[handle]; ok {
@@ -151,4 +157,84 @@ func CloseAttached(handle int32) {
 	if o != nil {
 		o.Close()
 	}
+}
+
+func attached(handle int32) *Outer {
+	attachMu.Lock()
+	defer attachMu.Unlock()
+	return byHandle[handle]
+}
+
+// AttachedConfig returns the entry device's UAPI config for a tunnel handle.
+func AttachedConfig(handle int32) (string, bool) {
+	o := attached(handle)
+	if o == nil || o.Dev == nil {
+		return "", false
+	}
+	settings, err := o.Dev.IpcGet()
+	if err != nil {
+		return "", false
+	}
+	return settings, true
+}
+
+// UpdateAttachedPeers updates the entry device's peers in place, like the exit's peer update.
+func UpdateAttachedPeers(handle int32, config string) error {
+	o := attached(handle)
+	if o == nil || o.Dev == nil {
+		return fmt.Errorf("no entry hop for handle %d", handle)
+	}
+	conf, err := wireproxyawg.ParseConfigString(strings.Clone(config))
+	if err != nil {
+		return err
+	}
+	req, err := wireproxyawg.CreatePeerIPCRequest(conf.Device)
+	if err != nil {
+		return err
+	}
+	before := lastHandshake(o.Dev)
+	if err := o.Dev.IpcSet(req.IpcRequest); err != nil {
+		return err
+	}
+	util.ForceHandshakes(o.Dev, tag)
+	// The exit's packets now leave the entry from a new address, which servers such as WARP drop
+	// for a session started on the old one. Its handshake waits for the entry's, as one sent on
+	// the entry's old session is lost.
+	if inner := o.inner; inner != nil {
+		go func() {
+			deadline := time.Now().Add(entryHandshakeWait)
+			for time.Now().Before(deadline) && lastHandshake(o.Dev) <= before {
+				time.Sleep(50 * time.Millisecond)
+			}
+			util.ForceHandshakes(inner, tag)
+		}()
+	}
+	return nil
+}
+
+const entryHandshakeWait = 5 * time.Second
+
+// lastHandshake is the newest completed handshake on dev, in UAPI's unix seconds and nanoseconds.
+func lastHandshake(dev *device.Device) int64 {
+	uapi, err := dev.IpcGet()
+	if err != nil {
+		return 0
+	}
+	var newest, sec int64
+	for _, line := range strings.Split(uapi, "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "last_handshake_time_sec":
+			sec, _ = strconv.ParseInt(value, 10, 64)
+		case "last_handshake_time_nsec":
+			nsec, _ := strconv.ParseInt(value, 10, 64)
+			if t := sec*1_000_000_000 + nsec; t > newest {
+				newest = t
+			}
+		}
+	}
+	return newest
 }
