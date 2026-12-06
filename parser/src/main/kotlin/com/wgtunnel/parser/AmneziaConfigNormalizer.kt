@@ -4,7 +4,7 @@ object AmneziaConfigNormalizer {
 
     private val compatibilityDefaults =
         mapOf(
-            "Jc" to 4,
+            "Jc" to 6,
             "Jmin" to 40,
             "Jmax" to 70,
             "S1" to 0,
