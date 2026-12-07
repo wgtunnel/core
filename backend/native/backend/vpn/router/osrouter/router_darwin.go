@@ -144,8 +144,8 @@ func (r *darwinRouter) Set(c *router.Config) error {
 
 	// Drop the service before routes go, so configd restores the physical default
 	// itself. Also clears keys a crashed run left behind.
-	svc4, svc6 := r.tunnelServiceAddrs(newC)
-	if !svc4.IsValid() && !svc6.IsValid() {
+	svc := r.tunnelService(newC)
+	if svc.IsEmpty() {
 		if err := dns.RemoveTunnelService(); err != nil {
 			log.Error(tag, "remove tunnel service: %v", err)
 		}
@@ -176,8 +176,8 @@ func (r *darwinRouter) Set(c *router.Config) error {
 	if err := r.syncDNS(newC, prevC); err != nil {
 		log.Error(tag, "sync DNS (continuing): %v", err)
 	}
-	if svc4.IsValid() || svc6.IsValid() {
-		if err := dns.SetTunnelService(r.iface, svc4, svc6); err != nil {
+	if !svc.IsEmpty() {
+		if err := dns.SetTunnelService(r.iface, svc); err != nil {
 			log.Error(tag, "publish tunnel service (continuing): %v", err)
 		}
 	}
@@ -834,21 +834,34 @@ func (r *darwinRouter) syncForwarding(c *router.Config) {
 	}
 }
 
-// tunnelServiceAddrs picks the addresses to publish as the primary service, one per
-// family the tunnel carries a default route for. configd elects each family's primary
-// on its own, so a family left unpublished stays on the physical network. Without the
-// IPv6 entity, getaddrinfo drops AAAA answers when the physical network has no IPv6.
-func (r *darwinRouter) tunnelServiceAddrs(c *router.Config) (v4, v6 netip.Addr) {
+// tunnelService picks what to publish to configd. A family the tunnel carries a default
+// route for is primary. Without it macOS has no service for that family and getaddrinfo
+// drops its answers (AAAA on an IPv4-only network). configd couples the families of a
+// service, so a primary IPv6 alone also takes IPv4 off the physical network. The other
+// family goes along as a non-primary entity, which lets configd elect each family on its
+// own. If that family is isolated anyway, or has no tunnel address, it is left out.
+func (r *darwinRouter) tunnelService(c *router.Config) dns.TunnelService {
+	var svc dns.TunnelService
 	for _, a := range c.TunnelAddrs {
 		addr := a.Addr()
 		switch {
-		case addr.Is4() && !v4.IsValid() && familyUsable(c, true):
-			v4 = addr
-		case addr.Is6() && !v6.IsValid() && familyUsable(c, false) && r.v6Available:
-			v6 = addr
+		case addr.Is4() && !svc.V4.IsValid():
+			svc.V4 = addr
+		case addr.Is6() && !svc.V6.IsValid() && r.v6Available:
+			svc.V6 = addr
 		}
 	}
-	return
+	svc.Primary4 = svc.V4.IsValid() && familyUsable(c, true)
+	svc.Primary6 = svc.V6.IsValid() && familyUsable(c, false)
+	switch {
+	case !svc.Primary4 && !svc.Primary6:
+		return dns.TunnelService{}
+	case !svc.Primary4 && familyIsolated(c, true):
+		svc.V4 = netip.Addr{}
+	case !svc.Primary6 && familyIsolated(c, false):
+		svc.V6 = netip.Addr{}
+	}
+	return svc
 }
 
 func (r *darwinRouter) syncDNS(newC, prevC *router.Config) error {

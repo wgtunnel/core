@@ -158,15 +158,26 @@ func removeGlobalDNS() error {
 	return fmt.Errorf("scutil remove: %s", out)
 }
 
-// SetTunnelService publishes iface as the primary service for each valid address.
-// An invalid address removes that family.
-func SetTunnelService(iface string, v4, v6 netip.Addr) error {
-	if !v4.IsValid() && !v6.IsValid() {
+// TunnelService is what the tunnel publishes to configd. An invalid address leaves that
+// family out. A primary family takes over from the physical network so the other one
+// only stops configd coupling the families.
+type TunnelService struct {
+	V4, V6             netip.Addr
+	Primary4, Primary6 bool
+}
+
+func (s TunnelService) IsEmpty() bool { return !s.V4.IsValid() && !s.V6.IsValid() }
+
+// SetTunnelService publishes iface as a network service. configd couples a service's
+// families, so a primary IPv6 alone demotes the physical IPv4 (and the reverse). A
+// service whose families differ in rank is elected per family instead.
+func SetTunnelService(iface string, svc TunnelService) error {
+	if svc.IsEmpty() {
 		return RemoveTunnelService()
 	}
 	key := tunnelServiceKey()
 	var script strings.Builder
-	writeEntity := func(entity string, addr netip.Addr, lenKey, lenValue string) {
+	writeEntity := func(entity string, addr netip.Addr, primary bool, lenKey, lenValue string) {
 		if !addr.IsValid() {
 			script.WriteString("remove " + key + "/" + entity + "\n")
 			return
@@ -177,11 +188,14 @@ func SetTunnelService(iface string, v4, v6 netip.Addr) error {
 		script.WriteString("d.add Router " + addr.String() + "\n")
 		script.WriteString("d.add InterfaceName ")
 		writeScutilString(&script, iface)
-		script.WriteString("\nd.add OverridePrimary # 1\n")
+		script.WriteString("\n")
+		if primary {
+			script.WriteString("d.add OverridePrimary # 1\n")
+		}
 		script.WriteString("set " + key + "/" + entity + "\n")
 	}
-	writeEntity("IPv4", v4, "SubnetMasks", "255.255.255.255")
-	writeEntity("IPv6", v6, "PrefixLength #", "128")
+	writeEntity("IPv4", svc.V4, svc.Primary4, "SubnetMasks", "255.255.255.255")
+	writeEntity("IPv6", svc.V6, svc.Primary6, "PrefixLength #", "128")
 	script.WriteString("quit\n")
 	out, err := runScutil(script.String())
 	if err != nil {
@@ -190,7 +204,8 @@ func SetTunnelService(iface string, v4, v6 netip.Addr) error {
 	if out = onlyScutilErrors(out); out != "" {
 		return fmt.Errorf("scutil set tunnel service: %s", out)
 	}
-	log.Debug(tag, "Published tunnel service (v4=%v v6=%v)", v4.IsValid(), v6.IsValid())
+	log.Debug(tag, "Published tunnel service (v4=%v/%v v6=%v/%v)",
+		svc.V4.IsValid(), svc.Primary4, svc.V6.IsValid(), svc.Primary6)
 	return nil
 }
 
