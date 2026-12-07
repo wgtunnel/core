@@ -76,6 +76,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 // A fresh peer resolve, room for the custom DNS upstream lookup (5s) plus the query and a retry
 private val FRESH_RESOLVE_TIMEOUT = 15.seconds
 
+// A HandshakeFailure that heals faster than this is WireGuard re-handshaking after hearing nothing
+// back for data, with the handshake itself going through fine
+private const val QUICK_RECOVERY_MS = 2_000L
+
 class TunnelBackend(
     private val scope: CoroutineScope,
     override val applicationProvider: ApplicationProvider,
@@ -903,11 +907,20 @@ class TunnelBackend(
     fun updateTunnelTransportState(id: Int, newState: Tunnel.State) {
         updateActiveTunnel(id) { tunnel ->
             val stateChanged = tunnel.transportState != newState
+            val now = System.currentTimeMillis()
+            val quickRecovery =
+                stateChanged &&
+                    tunnel.transportState is Tunnel.State.Up.HandshakeFailure &&
+                    newState is Tunnel.State.Up.Healthy &&
+                    now - tunnel.lastHealthChangeMs < QUICK_RECOVERY_MS
             tunnel.copy(
                 transportState = newState,
+                quickRecoveryCount =
+                    if (quickRecovery) tunnel.quickRecoveryCount + 1
+                    else tunnel.quickRecoveryCount,
                 lastHealthChangeMs =
                     if (stateChanged || tunnel.lastHealthChangeMs == 0L) {
-                        System.currentTimeMillis()
+                        now
                     } else {
                         tunnel.lastHealthChangeMs
                     },
@@ -983,6 +996,7 @@ class TunnelBackend(
                     shouldKeepFailureRecoveryEpisode =
                         active.shouldKeepFailureRecoveryEpisode(network.isUsable),
                     transportHealthy = active.isTransportHealthy(),
+                    quickRecoveryCount = active.quickRecoveryCount,
                     bootstrapPending =
                         active.bootstrapState is BootstrapState.ResolvingDns ||
                             active.bootstrapState is BootstrapState.UpdatingPeers,
