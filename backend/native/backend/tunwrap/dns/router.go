@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/miekg/dns"
+	"github.com/wgtunnel/backend/dns/transport"
 	"github.com/wgtunnel/backend/log"
 )
 
@@ -76,7 +77,7 @@ func (r *SimpleRouter) Exchange(ctx context.Context, msg *dns.Msg) (*ExchangeRes
 			return nil, fmt.Errorf("dns: transport %q not found", rule.Transport)
 		}
 		log.Debug(routerTag, "route name=%s to transport=%s (suffix rule)", logName, rule.Transport)
-		resp, err := t.Exchange(ctx, msg)
+		resp, err := exchange(ctx, t, msg)
 		if err != nil {
 			log.Error(routerTag, "exchange name=%s transport=%s (suffix rule): %v", logName, rule.Transport, err)
 			return nil, err
@@ -93,7 +94,7 @@ func (r *SimpleRouter) Exchange(ctx context.Context, msg *dns.Msg) (*ExchangeRes
 		return nil, fmt.Errorf("dns: final transport %q not found", r.final)
 	}
 	log.Debug(routerTag, "route name=%s to transport=%s (default)", logName, r.final)
-	resp, err := t.Exchange(ctx, msg)
+	resp, err := exchange(ctx, t, msg)
 	if err != nil {
 		log.Error(routerTag, "exchange name=%s transport=%s (default): %v", logName, r.final, err)
 		return nil, err
@@ -103,6 +104,13 @@ func (r *SimpleRouter) Exchange(ctx context.Context, msg *dns.Msg) (*ExchangeRes
 }
 
 func (r *SimpleRouter) Close() error { return nil }
+
+// exchange bounds the lookup by the transport's own timeout, which grows on slow links.
+func exchange(ctx context.Context, t transport.Transport, msg *dns.Msg) (*dns.Msg, error) {
+	ctx, cancel := context.WithTimeout(ctx, transport.QueryTimeout(t))
+	defer cancel()
+	return t.Exchange(ctx, msg)
+}
 
 func normalizeDNSName(name string) string {
 	name = strings.ToLower(name)

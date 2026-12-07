@@ -12,6 +12,7 @@ import (
 
 	awgtun "github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	"github.com/miekg/dns"
+	"github.com/wgtunnel/backend/dns/transport"
 	"github.com/wgtunnel/backend/dns/transport/local"
 	"github.com/wgtunnel/backend/log"
 	tunDns "github.com/wgtunnel/backend/tunwrap/dns"
@@ -26,7 +27,6 @@ const (
 	// giving up. Only matters once maxInFlightDNS is actually exhausted.
 	dnsSemWait       = 2 * time.Second
 	maxCacheEntries  = 512
-	dnsQueryTimeout  = 5 * time.Second
 	noHandleCacheTTL = 30 * time.Second
 	tag              = "WrapperTun"
 )
@@ -395,7 +395,8 @@ func (f *WrapperTUN) resolveAndReply(orig *parsedPacket) {
 			return cached, nil
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), dnsQueryTimeout)
+		// The router narrows this to the chosen transport's timeout
+		ctx, cancel := context.WithTimeout(context.Background(), transport.MaxQueryTimeout)
 		defer cancel()
 
 		result, err := engine.Exchange(ctx, msg)

@@ -47,6 +47,10 @@ func New(rawURLs []string, serverName string) *Transport {
 
 func (t *Transport) Type() string { return "doh" }
 
+func (t *Transport) QueryTimeout() time.Duration {
+	return t.rtt.QueryTimeout(transport.DefaultQueryTimeout)
+}
+
 // httpClient returns the shared http.Client, creating it on first use. Safe to call
 // concurrently with Close()
 func (t *Transport) httpClient() *http.Client {
@@ -68,8 +72,9 @@ func (t *Transport) httpClient() *http.Client {
 	if t.DialContext != nil {
 		tr.DialContext = t.DialContext
 	}
+	// The request context sets the real deadline, see QueryTimeout
 	t.client = &http.Client{
-		Timeout:   t.Timeout,
+		Timeout:   transport.MaxQueryTimeout,
 		Transport: tr,
 	}
 	return t.client
@@ -108,7 +113,16 @@ func (t *Transport) exchangeOne(ctx context.Context, wire []byte, rawURL string)
 	var conn atomic.Pointer[net.Conn]
 	var reused atomic.Bool
 	var wrote atomic.Int64
+	var connecting atomic.Int64
 	trace := &httptrace.ClientTrace{
+		// A connect takes one round trip, so a slow link is measured even when the lookup
+		// then runs out of time
+		ConnectStart: func(string, string) { connecting.Store(time.Now().UnixNano()) },
+		ConnectDone: func(_, _ string, err error) {
+			if s := connecting.Load(); s != 0 && err == nil {
+				t.rtt.Observe(time.Duration(time.Now().UnixNano() - s))
+			}
+		},
 		GotConn: func(info httptrace.GotConnInfo) {
 			conn.Store(&info.Conn)
 			reused.Store(info.Reused)

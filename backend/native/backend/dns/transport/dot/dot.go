@@ -100,6 +100,10 @@ func New(servers []string, serverName string) *Transport {
 
 func (t *Transport) Type() string { return "dot" }
 
+func (t *Transport) QueryTimeout() time.Duration {
+	return t.rtt.QueryTimeout(transport.DefaultQueryTimeout)
+}
+
 // init lazily builds the fallback dns.Client used only when no DialContext is supplied
 func (t *Transport) init() {
 	t.initOnce.Do(func() {
@@ -165,7 +169,7 @@ func (t *Transport) exchangePooled(ctx context.Context, msg *dns.Msg, server str
 		return nil, err
 	}
 
-	limit := t.Timeout
+	limit := t.QueryTimeout()
 	if reused {
 		limit = t.rtt.StallTimeout(reusedReplyTimeout)
 	}
@@ -184,7 +188,7 @@ func (t *Transport) exchangePooled(ctx context.Context, msg *dns.Msg, server str
 		if dialErr != nil {
 			return nil, dialErr
 		}
-		m, keepalive, err = t.exchangeOnConn(ctx, fresh, msg, t.Timeout)
+		m, keepalive, err = t.exchangeOnConn(ctx, fresh, msg, t.QueryTimeout())
 		if err != nil {
 			_ = fresh.Close()
 			return nil, err
@@ -397,10 +401,14 @@ func (t *Transport) tlsConfig() *tls.Config {
 }
 
 func (t *Transport) dialConn(ctx context.Context, server string) (*dns.Conn, error) {
+	start := time.Now()
 	raw, err := t.DialContext(ctx, "tcp", server)
 	if err != nil {
 		return nil, err
 	}
+	// A connect takes one round trip, so a slow link is measured even when the lookup then
+	// runs out of time
+	t.rtt.Observe(time.Since(start))
 	tlsConn := tls.Client(raw, t.tlsConfig())
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = raw.Close()
