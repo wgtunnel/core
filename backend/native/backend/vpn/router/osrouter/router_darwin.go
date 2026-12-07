@@ -834,13 +834,11 @@ func (r *darwinRouter) syncForwarding(c *router.Config) {
 	}
 }
 
-// tunnelServiceAddrs picks the addresses to publish as the primary service. Only a
-// tunnel that owns both families qualifies. OverridePrimary takes over both, so a
-// split tunnel would lose the physical network's other family.
+// tunnelServiceAddrs picks the addresses to publish as the primary service, one per
+// family the tunnel carries a default route for. configd elects each family's primary
+// on its own, so a family left unpublished stays on the physical network. Without the
+// IPv6 entity, getaddrinfo drops AAAA answers when the physical network has no IPv6.
 func (r *darwinRouter) tunnelServiceAddrs(c *router.Config) (v4, v6 netip.Addr) {
-	if !familyIsolated(c, true) || !familyIsolated(c, false) {
-		return
-	}
 	for _, a := range c.TunnelAddrs {
 		addr := a.Addr()
 		switch {
