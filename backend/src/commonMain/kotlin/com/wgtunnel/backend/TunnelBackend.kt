@@ -116,6 +116,27 @@ class TunnelBackend(
         BackendRuntime.install(runtimeManager, this, applicationProvider)
         setStatusCallback(this)
         UnderlayNetworkSynchronizer(networkMonitor, scope)
+        scope.launch { underlayLinkMtuUpdates().collect { followNetworkMtu(it) } }
+    }
+
+    // Desktop VPN tunnels without an MTU follow the network's, like the official desktop clients,
+    // changing the interface in place. Proxy mode's netstack can't change MTU while running.
+    private suspend fun followNetworkMtu(linkMtu: Int) = tunnelMutex.withLock {
+        _status.value.activeTunnels.forEach { (id, active) ->
+            if (!active.followsNetworkMtu) return@forEach
+            val mode = active.mode as? BackendMode.Vpn ?: return@forEach
+            val mtu = MultihopMtu.singleHopAutoMtu(mode.config, linkMtu)
+            val current = mode.config.`interface`.mtu
+            if (current == mtu) return@forEach
+            val handle = byTunnelId[id] ?: return@forEach
+            if (!runtimeManager.getOrCreateVpnRuntime().setMtu(handle, mtu)) {
+                log.w { "Tunnel $id: couldn't change MTU $current to $mtu for the network" }
+                return@forEach
+            }
+            log.i { "Tunnel $id: MTU $current changed to $mtu to follow the network" }
+            val config = mode.config.copy(`interface` = mode.config.`interface`.copy(mtu = mtu))
+            updateActiveTunnel(id) { it.copy(mode = mode.withConfig(config)) }
+        }
     }
 
     private val endpointResolver =
@@ -171,11 +192,21 @@ class TunnelBackend(
 
             // AllowedIPs is narrowed by DisallowedIPs here, so the engine, routes and recovery see
             // the ranges that really go through the tunnel.
-            // MTUs are sized here: multihop fits the exit inside the entry, and an IPv6 tunnel is
-            // never run below the 1280 IPv6 needs.
+            // MTUs are sized here: multihop fits the exit inside the entry and, on desktop, the
+            // entry inside the network. A single hop without an MTU gets the platform default,
+            // and an IPv6 tunnel never runs below 1280.
             val (balancedConfig, outerConfig, mtuAdjustments) =
-                MultihopMtu.balance(mode.config.resolved(), outerConfig?.resolved())
+                MultihopMtu.balance(
+                    mode.config.resolved(),
+                    outerConfig?.resolved(),
+                    singleHopDefault = defaultTunnelMtu(),
+                    linkMtu = underlayLinkMtu(),
+                )
             mtuAdjustments.forEach { log.i { "Tunnel ${tunnel.id}: $it" } }
+            val followsNetworkMtu =
+                mode is BackendMode.Vpn &&
+                    outerConfig == null &&
+                    mode.config.`interface`.mtu?.takeIf { it > 0 } == null
             val mode = mode.withConfig(balancedConfig)
 
             addOrReplaceActiveTunnel(
@@ -186,6 +217,7 @@ class TunnelBackend(
                     mode = mode,
                     tunnelDnsConfig = tunnelDnsConfig,
                     outerConfig = outerConfig,
+                    followsNetworkMtu = followsNetworkMtu,
                 ),
             )
             applicationProvider.refreshStatusUi()

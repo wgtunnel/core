@@ -24,6 +24,8 @@ data class ActiveTunnel(
     val tunnelDnsConfig: TunnelDnsConfig? = null,
     val lastBootstrapResolution: BootstrapResolution? = null,
     val outerConfig: Config? = null,
+    /** A single-hop VPN tunnel without an MTU, whose MTU follows the network's. */
+    val followsNetworkMtu: Boolean = false,
 ) {
     fun getRuntimeTunnelDnsConfig(): TunnelDnsConfig? {
         return lastBootstrapResolution?.resolvedTunnelDnsConfig ?: tunnelDnsConfig

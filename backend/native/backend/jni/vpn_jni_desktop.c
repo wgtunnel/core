@@ -7,6 +7,7 @@
 extern int createInterface(struct go_string ifname, struct go_string config);
 extern void destroyInterface(struct go_string ifname);
 extern int refreshVpnTunnel(int handle, struct go_string config);
+extern int setVpnTunnelMtu(int handle, int mtu);
 
 void
 vpn_jni_desktop_onload(JNIEnv *env)
@@ -57,4 +58,13 @@ Java_com_wgtunnel_backend_DesktopVpnBackend_refreshTunnel(
     ret = refreshVpnTunnel((int)handle, set_g);
     release_jstring(env, settings, set_p);
     return (jint)ret;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_wgtunnel_backend_DesktopVpnBackend_setTunnelMtu(
+        JNIEnv *env, jclass c, jint handle, jint mtu)
+{
+    (void)env;
+    (void)c;
+    return (jint)setVpnTunnelMtu((int)handle, (int)mtu);
 }

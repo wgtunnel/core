@@ -193,6 +193,7 @@ func (m *windowsMonitor) refresh() {
 		}
 	}
 
+	info.MTU = info.LinkMTU()
 	if prev.Equal(info) {
 		m.mu.Unlock()
 		return

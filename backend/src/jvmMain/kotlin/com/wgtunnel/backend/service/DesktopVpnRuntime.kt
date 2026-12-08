@@ -37,6 +37,13 @@ internal object DesktopVpnRuntime : VpnRuntime {
         }
     }
 
+    override fun setMtu(handle: Int, mtu: Int): Boolean =
+        try {
+            DesktopVpnBackend.setTunnelMtu(handle, mtu) >= 0
+        } catch (_: UnsatisfiedLinkError) {
+            false
+        }
+
     override fun detachVpnTunnelFd(): Int? = null
 
     override fun startHevSocks5Bridge(port: Int, password: String) {

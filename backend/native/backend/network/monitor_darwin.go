@@ -30,6 +30,7 @@ type darwinMonitor struct {
 	stopOnce sync.Once
 	stopCh   chan struct{}
 	routeFd  int
+	kevFd    int
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -66,6 +67,7 @@ func (m *darwinMonitor) Start() error {
 	m.mu.Unlock()
 
 	m.refresh()
+	m.startMTUEvents()
 
 	fd, err := unix.Socket(unix.AF_ROUTE, unix.SOCK_RAW, unix.AF_UNSPEC)
 	if err != nil {
@@ -150,6 +152,12 @@ func (m *darwinMonitor) Stop() {
 			_ = unix.Close(m.routeFd)
 			m.routeFd = 0
 		}
+		m.mu.Lock()
+		if m.kevFd > 0 {
+			_ = unix.Close(m.kevFd)
+			m.kevFd = 0
+		}
+		m.mu.Unlock()
 	})
 }
 
@@ -158,6 +166,7 @@ func (m *darwinMonitor) refresh() {
 	prev := m.current
 	m.mu.RUnlock()
 	info := lookupUnderlay(m.ctx, prev)
+	info.MTU = info.LinkMTU()
 	m.mu.Lock()
 	changed := !m.current.Equal(info)
 	if changed {

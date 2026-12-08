@@ -144,6 +144,10 @@ func (r *windowsRouter) Set(c *router.Config) error {
 		log.Debug(tag, "teardown without the adapter: %v", err)
 		r.syncEndpointRoutes(nil, nil)
 	}
+	// Wintun has no MTU of its own to watch, so the engine only learns a new one from here
+	if newC.MTU > 0 && newC.MTU != prevC.MTU && r.nativeTun != nil {
+		r.nativeTun.ForceMTU(newC.MTU)
+	}
 
 	// dns
 	isPrevFull := prevC.HasAnyDefaultRoute()
@@ -585,9 +589,13 @@ func (r *windowsRouter) syncEndpointRoutes(endpoints, tunnelAddrs []netip.Prefix
 
 		if existing, ok := r.protectedEndpoints[prefix]; ok {
 			if existing.luid == wantLUID && existing.nextHop == wantNextHop {
-				continue // already protected correctly
-			}
-			if err := existing.luid.DeleteRoute(prefix, existing.nextHop); err != nil {
+				// Windows drops an adapter's routes when it resets, such as for an MTU change,
+				// and the adapter comes back with the same gateway.
+				if _, err := wantLUID.Route(prefix, wantNextHop); err == nil {
+					continue // already protected correctly
+				}
+				log.Debug(tag, "Peer endpoint route %s is gone, adding it back", log.RedactIP(prefix.Addr()))
+			} else if err := existing.luid.DeleteRoute(prefix, existing.nextHop); err != nil {
 				log.Debug(tag, "Failed to remove outdated peer endpoint route %s: %v", log.RedactIP(prefix.Addr()), err)
 			}
 			delete(r.protectedEndpoints, prefix)

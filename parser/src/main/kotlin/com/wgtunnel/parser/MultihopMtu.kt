@@ -14,6 +14,25 @@ object MultihopMtu {
     /** The same over IPv6 (40). */
     const val WG_OVERHEAD_IPV6 = 80
 
+    // Default MTU used by other apps, also our cap for detected network MTU
+    const val AUTO_MAX_MTU = 1420
+
+    /**
+     * The MTU for a tunnel that doesn't set one, sized from the network it runs over. Ranged to
+     * [MIN_EXIT_MTU] and at most [AUTO_MAX_MTU]. An unknown link gets [AUTO_MAX_MTU]. A tunnel with
+     * an IPv6 address also needs [IPV6_MIN_MTU], see [singleHopAutoMtu].
+     */
+    fun autoMtu(linkMtu: Int?): Int =
+        linkMtu
+            ?.takeIf { it > 0 }
+            ?.let { (it - WG_OVERHEAD_IPV6).coerceIn(MIN_EXIT_MTU, AUTO_MAX_MTU) } ?: AUTO_MAX_MTU
+
+    /** [autoMtu] for [config], kept at [IPV6_MIN_MTU] or more when it has an IPv6 address. */
+    fun singleHopAutoMtu(config: Config, linkMtu: Int?): Int {
+        val mtu = autoMtu(linkMtu)
+        return if (mtu < IPV6_MIN_MTU && config.`interface`.hasIpv6Address) IPV6_MIN_MTU else mtu
+    }
+
     /**
      * MTUs to run with. [adjustments] explains every value that differs from what the configs ask
      * for, so callers can log why.
@@ -23,7 +42,9 @@ object MultihopMtu {
     /**
      * Multihop wraps the exit hop's packets inside the entry hop's tunnel, so the entry must carry
      * a full exit packet plus its overhead.
-     * - Entry MTU on auto: the entry grows to fit the exit, capped to [MAX_ENTRY_MTU].
+     * - Entry MTU on auto: the entry grows to fit the exit, capped to [MAX_ENTRY_MTU] and, when
+     *   [linkMtu] is known, to what the network carries (its MTU minus the IPv6 overhead). The exit
+     *   shrinks to fit under that cap.
      * - Entry MTU set: the exit shrinks to fit inside it, since some entry providers can't carry
      *   larger packets. An exit with an IPv6 address stops at [IPV6_MIN_MTU] and the entry grows to
      *   fit it instead: fragmenting inside the entry is no fallback, as providers such as
@@ -31,10 +52,15 @@ object MultihopMtu {
      *
      * A configured MTU below [IPV6_MIN_MTU] on a tunnel with an IPv6 address is raised to it.
      * Android, Linux and Windows refuse such a tunnel, and macOS runs it with IPv6 dropping the
-     * full-size packets every IPv6 link must carry. Single hop only gets this, and an MTU left on
-     * auto stays on auto.
+     * full-size packets every IPv6 link must carry. Single hop only gets this, plus
+     * [singleHopDefault] when it sets no MTU. Multihop sizes both hops itself.
      */
-    fun balance(exit: Config, entry: Config?): Result {
+    fun balance(
+        exit: Config,
+        entry: Config?,
+        singleHopDefault: Int? = null,
+        linkMtu: Int? = null,
+    ): Result {
         val adjustments = mutableListOf<String>()
 
         fun floor(config: Config, mtu: Int, label: String): Int {
@@ -47,8 +73,14 @@ object MultihopMtu {
 
         val requestedExit = exit.`interface`.mtu?.takeIf { it > 0 }
         if (entry == null) {
-            val mtu = requestedExit ?: return Result(exit, null, adjustments)
-            return Result(exit.withMtu(floor(exit, mtu, "MTU")), null, adjustments)
+            if (requestedExit != null) {
+                return Result(exit.withMtu(floor(exit, requestedExit, "MTU")), null, adjustments)
+            }
+            val default =
+                singleHopDefault?.takeIf { it > 0 } ?: return Result(exit, null, adjustments)
+            val mtu = floor(exit, default, "default MTU")
+            adjustments += "MTU not set, using $mtu"
+            return Result(exit.withMtu(mtu), null, adjustments)
         }
 
         var exitMtu = floor(exit, requestedExit ?: DEFAULT_MTU, "exit MTU")
@@ -73,12 +105,23 @@ object MultihopMtu {
                 }
             }
         } else {
-            if (exitMtu + overhead > MAX_ENTRY_MTU) {
-                val fitted = (MAX_ENTRY_MTU - overhead).coerceAtLeast(MIN_EXIT_MTU)
-                adjustments += "exit MTU $exitMtu lowered to $fitted to fit a $MAX_ENTRY_MTU entry"
-                exitMtu = fitted
+            val networkCap = linkMtu?.takeIf { it > 0 }?.let { it - WG_OVERHEAD_IPV6 }
+            val cap = minOf(MAX_ENTRY_MTU, networkCap ?: MAX_ENTRY_MTU)
+            val capLabel = if (cap < MAX_ENTRY_MTU) "the network's $linkMtu" else "a $cap entry"
+            if (exitMtu + overhead > cap) {
+                val smallest = if (exit.`interface`.hasIpv6Address) IPV6_MIN_MTU else MIN_EXIT_MTU
+                val fitted = (cap - overhead).coerceAtLeast(minOf(smallest, exitMtu))
+                if (fitted < exitMtu) {
+                    adjustments += "exit MTU $exitMtu lowered to $fitted to fit $capLabel"
+                    exitMtu = fitted
+                }
             }
-            entryMtu = exitMtu + overhead
+            entryMtu = floor(entry, exitMtu + overhead, "entry MTU")
+            if (entryMtu > cap) {
+                adjustments +=
+                    "entry MTU $entryMtu is above what $capLabel carries ($cap): IPv6 needs " +
+                        "at least $IPV6_MIN_MTU, so its packets may fragment"
+            }
         }
 
         return Result(exit.withMtu(exitMtu), entry.withMtu(entryMtu), adjustments)

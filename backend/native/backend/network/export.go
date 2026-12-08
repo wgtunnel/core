@@ -28,6 +28,7 @@ type networkInfoDTO struct {
 	HasIPv4       bool     `json:"hasIpv4"`
 	HasIPv6       bool     `json:"hasIpv6"`
 	DNSServers    []string `json:"dnsServers"`
+	MTU           int      `json:"mtu"`
 }
 
 func toDTO(info NetworkInfo) networkInfoDTO {
@@ -49,6 +50,7 @@ func toDTO(info NetworkInfo) networkInfoDTO {
 		HasIPv4:       info.HasIPv4,
 		HasIPv6:       info.HasIPv6,
 		DNSServers:    nonNilStrings(info.DNSServers),
+		MTU:           info.MTU,
 	}
 }
 

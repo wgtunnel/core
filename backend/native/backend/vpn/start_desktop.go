@@ -369,6 +369,31 @@ func OnTunnelStopped(id int32) { closeDesktopExtras(id) }
 // moves the endpoint routes to the new endpoints, reopens the UDP sockets and starts new
 // handshakes. Recreating the adapter instead is what fails on Windows right after a wake, and
 // Single hop only as the hop's outer device is not touched.
+// setVpnTunnelMtu changes a running VPN tunnel's interface MTU without restarting it. Linux and
+// macOS report the change to the engine through the tun device, Windows through ForceMTU in the
+// router.
+//
+//export setVpnTunnelMtu
+func setVpnTunnelMtu(handle int32, mtu int32) int32 {
+	desktopMu.Lock()
+	ex := desktopExtras[handle]
+	desktopMu.Unlock()
+	if ex == nil || ex.router == nil || ex.routerCfg == nil {
+		return -1
+	}
+	cfg := ex.routerCfg.Clone()
+	cfg.MTU = int(mtu)
+	if err := ex.router.Set(cfg); err != nil {
+		log.Error(tag, "set MTU %d: %v", mtu, err)
+		return -1
+	}
+	desktopMu.Lock()
+	ex.routerCfg = cfg
+	desktopMu.Unlock()
+	log.Debug(tag, "tunnel %d MTU set to %d", handle, mtu)
+	return 0
+}
+
 //export refreshVpnTunnel
 func refreshVpnTunnel(handle int32, config string) int32 {
 	config = strings.Clone(config)
