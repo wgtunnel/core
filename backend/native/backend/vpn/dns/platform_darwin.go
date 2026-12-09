@@ -33,10 +33,14 @@ const (
 // globalDNSKey holds the tunnel DNS servers.
 func globalDNSKey() string { return serviceKey(releaseDNSServiceID, "dns") + "/DNS" }
 
-// tunnelServiceKey is the service a full tunnel publishes as primary. macOS only sends
-// A/AAAA queries for a family when some network service has a default route for it,
-// so it registers the way a Network Extension VPN does.
+// tunnelServiceKey is the service the tunnel publishes the way a Network Extension VPN
+// does: primary for a family it has a default route for, otherwise never primary.
 func tunnelServiceKey() string { return serviceKey(releaseTunnelServiceID, "tunnel") }
+
+// scopedDNSKey holds tunnel DNS bound to the tunnel interface. configd requests AAAA from
+// a scoped resolver when its service has an IPv6 address, even with no IPv6 network, so
+// a split tunnel resolves IPv6 names.
+func scopedDNSKey() string { return tunnelServiceKey() + "/DNS" }
 
 // serviceKey gives each install its own service, so a beta and a release install never
 // remove or overwrite each other's live entries.
@@ -51,28 +55,39 @@ func serviceKey(releaseID, role string) string {
 }
 
 // Profile DNS applies to all queries whenever servers are set, matching
-// Linux, Windows, and the WireGuard apps, regardless of AllowedIPs.
+// Linux, Windows, and the WireGuard apps, regardless of AllowedIPs. A scoped resolver
+// sends every query through iface, so it is only for servers the tunnel routes.
 func SetDNS(
 	ctx context.Context,
 	iface string,
 	servers []netip.Addr,
 	searchDomains []string,
+	scoped bool,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_ = iface
 	_ = removeResolverFiles()
 	usable := usableServers(servers)
 	if len(usable) == 0 {
 		_ = removeGlobalDNS()
+		_ = removeScopedDNS()
 		log.Debug(tag, "Skipping DNS apply (no usable servers, search=%d)", len(searchDomains))
 		return nil
 	}
-	if err := setGlobalDNS(usable, searchDomains); err != nil {
-		return err
+	if scoped {
+		if err := setDNSEntity(scopedDNSKey(), usable, searchDomains, iface); err != nil {
+			return err
+		}
+		_ = removeGlobalDNS()
+	} else {
+		if err := setDNSEntity(globalDNSKey(), usable, searchDomains, ""); err != nil {
+			return err
+		}
+		_ = removeScopedDNS()
 	}
-	log.Debug(tag, "Configured global DNS via scutil (servers=%d search=%d)", len(usable), len(searchDomains))
+	log.Debug(tag, "Configured DNS via scutil (servers=%d search=%d scoped=%v)",
+		len(usable), len(searchDomains), scoped)
 	return nil
 }
 
@@ -92,12 +107,7 @@ func RevertDNS(ctx context.Context, iface string) error {
 		return err
 	}
 	_ = iface
-	err1 := removeGlobalDNS()
-	err2 := removeResolverFiles()
-	if err1 != nil {
-		return err1
-	}
-	return err2
+	return errors.Join(removeGlobalDNS(), removeScopedDNS(), removeResolverFiles())
 }
 
 func ReadUnderlayDNS(ctx context.Context, ifIndex uint32, ifName string) ([]string, error) {
@@ -113,7 +123,9 @@ func ReadUnderlayDNS(ctx context.Context, ifIndex uint32, ifName string) ([]stri
 	return dnsFromScutil(ifName), nil
 }
 
-func setGlobalDNS(servers []netip.Addr, search []string) error {
+// setDNSEntity writes a resolver to key. With iface it is scoped to that interface, which
+// configd only honors when the entry names its own service.
+func setDNSEntity(key string, servers []netip.Addr, search []string, iface string) error {
 	var script strings.Builder
 	script.WriteString("d.init\n")
 	script.WriteString("d.add SearchOrder # 100000\n")
@@ -132,8 +144,13 @@ func setGlobalDNS(servers []netip.Addr, search []string) error {
 		}
 		script.WriteByte('\n')
 	}
+	if iface != "" {
+		script.WriteString("d.add InterfaceName ")
+		writeScutilString(&script, iface)
+		script.WriteString("\nd.add ConfirmedServiceID " + serviceID(tunnelServiceKey()) + "\n")
+	}
 	script.WriteString("set ")
-	script.WriteString(globalDNSKey())
+	script.WriteString(key)
 	script.WriteString("\nquit\n")
 	out, err := runScutil(script.String())
 	if err != nil {
@@ -146,8 +163,14 @@ func setGlobalDNS(servers []netip.Addr, search []string) error {
 	return nil
 }
 
-func removeGlobalDNS() error {
-	out, err := runScutil("remove " + globalDNSKey() + "\nquit\n")
+func serviceID(key string) string { return key[strings.LastIndex(key, "/")+1:] }
+
+func removeGlobalDNS() error { return removeKey(globalDNSKey()) }
+
+func removeScopedDNS() error { return removeKey(scopedDNSKey()) }
+
+func removeKey(key string) error {
+	out, err := runScutil("remove " + key + "\nquit\n")
 	if err != nil {
 		return err
 	}
@@ -160,7 +183,8 @@ func removeGlobalDNS() error {
 
 // TunnelService is what the tunnel publishes to configd. An invalid address leaves that
 // family out. A primary family takes over from the physical network so the other one
-// only stops configd coupling the families.
+// only stops configd coupling the families. With neither primary, the service only
+// carries the tunnel's addresses, for the scoped resolver.
 type TunnelService struct {
 	V4, V6             netip.Addr
 	Primary4, Primary6 bool
@@ -177,6 +201,11 @@ func SetTunnelService(iface string, svc TunnelService) error {
 	}
 	key := tunnelServiceKey()
 	var script strings.Builder
+	if !svc.Primary4 && !svc.Primary6 {
+		script.WriteString("d.init\nd.add PrimaryRank Never\nset " + key + "\n")
+	} else {
+		script.WriteString("remove " + key + "\n")
+	}
 	writeEntity := func(entity string, addr netip.Addr, primary bool, lenKey, lenValue string) {
 		if !addr.IsValid() {
 			script.WriteString("remove " + key + "/" + entity + "\n")
@@ -211,7 +240,7 @@ func SetTunnelService(iface string, svc TunnelService) error {
 
 func RemoveTunnelService() error {
 	key := tunnelServiceKey()
-	out, err := runScutil("remove " + key + "/IPv4\nremove " + key + "/IPv6\nquit\n")
+	out, err := runScutil("remove " + key + "/IPv4\nremove " + key + "/IPv6\nremove " + key + "\nquit\n")
 	if err != nil {
 		return err
 	}
@@ -225,7 +254,7 @@ func RemoveTunnelService() error {
 // daemon that exits without closing its tunnels leaves them behind, and the stale
 // service keeps a utun that no longer exists as the primary network.
 func PurgeSystemState() error {
-	err := errors.Join(RemoveTunnelService(), removeGlobalDNS())
+	err := errors.Join(RemoveTunnelService(), removeGlobalDNS(), removeScopedDNS())
 	_ = removeResolverFiles()
 	removeFakeDNSRoutes()
 	return err

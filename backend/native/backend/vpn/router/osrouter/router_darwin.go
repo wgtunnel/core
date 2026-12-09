@@ -840,6 +840,8 @@ func (r *darwinRouter) syncForwarding(c *router.Config) {
 // service, so a primary IPv6 alone also takes IPv4 off the physical network. The other
 // family goes along as a non-primary entity, which lets configd elect each family on its
 // own. If that family is isolated anyway, or has no tunnel address, it is left out.
+// A split tunnel publishes its addresses as a never-primary service, so the scoped
+// resolver asks for AAAA when the tunnel has an IPv6 address.
 func (r *darwinRouter) tunnelService(c *router.Config) dns.TunnelService {
 	var svc dns.TunnelService
 	for _, a := range c.TunnelAddrs {
@@ -855,7 +857,7 @@ func (r *darwinRouter) tunnelService(c *router.Config) dns.TunnelService {
 	svc.Primary6 = svc.V6.IsValid() && familyUsable(c, false)
 	switch {
 	case !svc.Primary4 && !svc.Primary6:
-		return dns.TunnelService{}
+		return svc
 	case !svc.Primary4 && familyIsolated(c, true):
 		svc.V4 = netip.Addr{}
 	case !svc.Primary6 && familyIsolated(c, false):
@@ -865,10 +867,28 @@ func (r *darwinRouter) tunnelService(c *router.Config) dns.TunnelService {
 }
 
 func (r *darwinRouter) syncDNS(newC, prevC *router.Config) error {
-	if slices.Equal(newC.DNS, prevC.DNS) && slices.Equal(newC.SearchDomains, prevC.SearchDomains) {
+	scoped := dnsRoutedIntoTunnel(newC)
+	if slices.Equal(newC.DNS, prevC.DNS) &&
+		slices.Equal(newC.SearchDomains, prevC.SearchDomains) &&
+		scoped == dnsRoutedIntoTunnel(prevC) {
 		return nil
 	}
-	return dns.SetDNS(r.ctx, r.iface, newC.DNS, newC.SearchDomains)
+	return dns.SetDNS(r.ctx, r.iface, newC.DNS, newC.SearchDomains, scoped)
+}
+
+// dnsRoutedIntoTunnel reports whether every DNS server is reached through the tunnel, so
+// a resolver scoped to it still reaches them all.
+func dnsRoutedIntoTunnel(c *router.Config) bool {
+	if len(c.DNS) == 0 {
+		return false
+	}
+	for _, ip := range c.DNS {
+		in := func(p netip.Prefix) bool { return p.Contains(ip) }
+		if !slices.ContainsFunc(c.Routes, in) || slices.ContainsFunc(c.Exceptions, in) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *darwinRouter) ifconfig(args ...string) error {
