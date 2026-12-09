@@ -4,7 +4,7 @@
 
 # WG Tunnel Core
 
-**The shared backend behind [WG Tunnel](https://github.com/wgtunnel/android) for Android and [WG Tunnel Desktop](https://github.com/wgtunnel/desktop).**
+**The shared backend behind [WG Tunnel Android](https://github.com/wgtunnel/android) and [WG Tunnel Desktop](https://github.com/wgtunnel/desktop).**
 
 WireGuard and AmneziaWG config parsing, tunnel orchestration and recovery, DNS bootstrap and native JNI, published as Kotlin Multiplatform libraries.
 
