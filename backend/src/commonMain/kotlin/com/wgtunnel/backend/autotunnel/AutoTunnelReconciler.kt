@@ -5,17 +5,21 @@ import com.wgtunnel.backend.state.BackendStatus
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -54,6 +58,7 @@ class AutoTunnelReconciler(
     private val startupSettle: Duration = Duration.ZERO,
     private val noInternetGrace: Duration = 10.seconds,
     private val retryDelay: Duration = 400.milliseconds,
+    private val timeSource: TimeSource = TimeSource.Monotonic,
 ) {
     private val log = Logger.withTag("AutoTunnelReconciler")
 
@@ -65,10 +70,13 @@ class AutoTunnelReconciler(
 
     private var job: Job? = null
     private var noInternetJob: Job? = null
+    private var wifiStopJob: Job? = null
+    private val wake = MutableStateFlow(0)
 
     @Volatile private var latest: AutoTunnelSnapshot? = null
     @Volatile private var hasUserOverride = false
     private var lastNetworkKey: String? = null
+    private var networkSince: TimeMark = timeSource.markNow()
     private var settled = false
 
     // Inputs we stopped retrying for. Our own failed starts pulse the running set, which would
@@ -90,7 +98,8 @@ class AutoTunnelReconciler(
                         updateFingerprint(it)
                     },
                     status.map { it.activeTunnels.keys }.distinctUntilChanged(),
-                ) { _, _ ->
+                    wake,
+                ) { _, _, _ ->
                 }
                 .conflate()
                 .collect {
@@ -107,6 +116,7 @@ class AutoTunnelReconciler(
         job?.cancel()
         job = null
         cancelNoInternetStop()
+        cancelWifiStopWait()
     }
 
     fun notifyUserOverride() {
@@ -155,6 +165,12 @@ class AutoTunnelReconciler(
             }
             is AutoTunnelDecision.Sync -> {
                 cancelNoInternetStop()
+                val wait = wifiStopWait(snapshot, decision)
+                if (wait > Duration.ZERO) {
+                    scheduleWifiStop(wait, decision.stop)
+                    return Pass.Settled
+                }
+                cancelWifiStopWait()
                 log.i { "Reconciling active=$before start=${decision.start} stop=${decision.stop}" }
                 apply(decision, actions)
                 if (activeTunnelIds() != before) Pass.Progressed else Pass.Stalled
@@ -190,6 +206,8 @@ class AutoTunnelReconciler(
             if (hasUserOverride) log.d { "Network changed, clearing user override" }
             hasUserOverride = false
             lastNetworkKey = key
+            networkSince = timeSource.markNow()
+            cancelWifiStopWait()
         }
     }
 
@@ -219,6 +237,35 @@ class AutoTunnelReconciler(
                 }
             }
         }
+    }
+
+    // Stopping only for a Wi-Fi waits until it has stayed connected for the policy's delay, so a
+    // Wi-Fi that keeps dropping, like one at the edge of its range, never takes the tunnel down.
+    // Captive portals keep their own handling.
+    private fun wifiStopWait(
+        snapshot: AutoTunnelSnapshot,
+        decision: AutoTunnelDecision.Sync,
+    ): Duration {
+        val network = snapshot.network
+        if (decision.start.isNotEmpty()) return Duration.ZERO
+        if (network.type != AutoTunnelNetworkType.WIFI || network.captivePortal) {
+            return Duration.ZERO
+        }
+        return snapshot.policy.wifiStopDelay - networkSince.elapsedNow()
+    }
+
+    private fun scheduleWifiStop(wait: Duration, stop: Set<Long>) {
+        if (wifiStopJob?.isActive == true) return
+        log.i { "Waiting $wait for Wi-Fi to stay connected before stopping $stop" }
+        wifiStopJob = scope.launch {
+            delay(wait)
+            wake.update { it + 1 }
+        }
+    }
+
+    private fun cancelWifiStopWait() {
+        wifiStopJob?.cancel()
+        wifiStopJob = null
     }
 
     private fun cancelNoInternetStop() {
