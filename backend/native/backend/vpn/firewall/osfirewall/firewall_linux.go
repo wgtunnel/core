@@ -132,6 +132,9 @@ func (f *LinuxFirewall) HasLeftoverRules() bool { return f.leftover }
 // Release has nothing to do, nftables keeps the tables after this process exits.
 func (f *LinuxFirewall) Release(bool) error { return nil }
 
+// SetAcrossReboot has nothing to do, the early boot unit puts the rules back after a reboot.
+func (f *LinuxFirewall) SetAcrossReboot(bool) error { return nil }
+
 func (f *LinuxFirewall) AddTunnelBypasses(iface string) error {
 	if !f.IsEnabled() {
 		return errors.New("kill switch must be enabled to add tunnel bypasses")

@@ -49,6 +49,8 @@ type WindowsFirewall struct {
 	persistReq  atomic.Bool
 
 	persistKillSwitch atomic.Bool
+	// with persistKillSwitch, every rule is persistent, see SetAcrossReboot
+	acrossReboot bool
 
 	blockedV4    atomic.Bool
 	blockedV6    atomic.Bool
@@ -63,8 +65,7 @@ type WindowsFirewall struct {
 
 	// rules an earlier process left in our sublayer, until taken over or removed
 	leftover []wf.RuleID
-	// every rule this process added and hasn't deleted, so Release can re-add them as
-	// persistent
+	// every rule this process added and hasn't deleted, so their persistence can change
 	added map[wf.RuleID]*wf.Rule
 }
 
@@ -423,7 +424,29 @@ func (f *WindowsFirewall) SetIndependentLockdown(enabled bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.persistKillSwitch.Store(enabled)
-	return f.reconcile()
+	if err := f.reconcile(); err != nil {
+		return err
+	}
+	f.setPersistentLocked(f.wantPersistent())
+	return nil
+}
+
+// SetAcrossReboot keeps every rule persistent while the kill switch is on, so Windows enforces
+// them at boot before the service starts even after a crash or power loss, when Release never
+// runs. Rules already in place are converted.
+func (f *WindowsFirewall) SetAcrossReboot(enabled bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.acrossReboot = enabled
+	if f.session != nil {
+		f.setPersistentLocked(f.wantPersistent())
+	}
+	return nil
+}
+
+// wantPersistent reports whether rules should be kept through a reboot. Caller holds f.mu.
+func (f *WindowsFirewall) wantPersistent() bool {
+	return f.acrossReboot && f.persistKillSwitch.Load()
 }
 
 func (f *WindowsFirewall) IsEnabled() bool {
@@ -704,8 +727,8 @@ func (f *WindowsFirewall) HasLeftoverRules() bool {
 }
 
 // Release closes the session. The session isn't dynamic, so the rules stay enforced.
-// With acrossReboot they are re-added as persistent filters first, which Windows enforces
-// at the next boot before the service starts.
+// With acrossReboot they are made persistent first, if SetAcrossReboot hasn't already, which
+// Windows enforces at the next boot before the service starts.
 func (f *WindowsFirewall) Release(acrossReboot bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -713,42 +736,46 @@ func (f *WindowsFirewall) Release(acrossReboot bool) error {
 		return nil
 	}
 	if acrossReboot {
-		f.persistLocked()
+		f.setPersistentLocked(true)
 	}
 	err := f.session.Close()
 	f.session = nil
 	return err
 }
 
-// persistLocked swaps each rule for a persistent copy, adding the copy before deleting the
-// original so nothing is unblocked in between. A rule that can't be copied still blocks
-// until reboot.
-func (f *WindowsFirewall) persistLocked() {
-	copied := 0
+// setPersistentLocked swaps each rule whose persistence differs for a copy that has it, adding
+// the copy before deleting the original so nothing is unblocked in between. The rule is updated
+// in place, so the lists that point to it stay valid. A rule that can't be copied keeps working
+// as it was.
+func (f *WindowsFirewall) setPersistentLocked(persistent bool) {
+	changed := 0
 	for id, r := range f.added {
-		if r.Persistent {
+		if r.Persistent == persistent {
 			continue
 		}
 		guid, err := windows.GenerateGUID()
 		if err != nil {
-			log.Error(tag, "persist rule %s: %v", r.Name, err)
+			log.Error(tag, "change persistence of rule %s: %v", r.Name, err)
 			continue
 		}
 		c := *r
 		c.ID = wf.RuleID(guid)
-		c.Persistent = true
+		c.Persistent = persistent
 		if err := f.session.AddRule(&c); err != nil {
-			log.Error(tag, "persist rule %s: %v", r.Name, err)
+			log.Error(tag, "change persistence of rule %s: %v", r.Name, err)
 			continue
 		}
 		if err := f.session.DeleteRule(id); err != nil {
-			log.Error(tag, "delete rule %s after persisting: %v", r.Name, err)
+			log.Error(tag, "delete rule %s after changing its persistence: %v", r.Name, err)
 		}
 		delete(f.added, id)
-		f.added[c.ID] = &c
-		copied++
+		*r = c
+		f.added[r.ID] = r
+		changed++
 	}
-	log.Debug(tag, "Kept %d WFP rules across reboot", copied)
+	if changed > 0 {
+		log.Debug(tag, "Set %d WFP rules persistent=%v", changed, persistent)
+	}
 }
 
 // ensureSession reuses the existing session if it's still alive, otherwise creates a new one.
@@ -1015,6 +1042,7 @@ func (f *WindowsFirewall) newRule(name string, w weight, layer wf.LayerID, condi
 		Weight:     uint64(w),
 		Conditions: conditions,
 		Action:     action,
+		Persistent: f.wantPersistent(),
 	}, nil
 }
 

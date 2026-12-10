@@ -91,6 +91,10 @@ func (f *DarwinFirewall) HasLeftoverRules() bool {
 	return f.leftover
 }
 
+// SetAcrossReboot has nothing to do, macOS drops pf rules on reboot and the daemon puts them back
+// when it starts.
+func (f *DarwinFirewall) SetAcrossReboot(bool) error { return nil }
+
 // Release keeps the anchor and pf enabled. ensurePF already saved the reference, so
 // whichever process later takes the rules over or removes them drops it.
 func (f *DarwinFirewall) Release(bool) error {
