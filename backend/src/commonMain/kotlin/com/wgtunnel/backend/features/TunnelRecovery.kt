@@ -90,6 +90,8 @@ internal class TunnelRecovery(
         // Down/Starting.
         val shouldKeepFailureRecoveryEpisode: Boolean,
         val transportHealthy: Boolean,
+        // HandshakeFailures that healed at once, see ActiveTunnel.quickRecoveryCount
+        val quickRecoveryCount: Long = 0L,
         val bootstrapPending: Boolean,
         val lastResolvedPeers: Map<PublicKey, DnsBootstrapResult>?,
         val networkIpv6: Ipv6Support,
@@ -106,6 +108,7 @@ internal class TunnelRecovery(
         launch { runFailureRecovery() }
         launch { runIpv6EndpointRecoveryJob() }
         launch { runNoIpv6NetworkJob() }
+        launch { runStalledTrafficJob() }
     }
 
     private enum class LoopStep {
@@ -447,6 +450,41 @@ internal class TunnelRecovery(
                 exhausted = false
                 fastSettle = false
                 ipv6FallbackTried = false
+            }
+        }
+    }
+
+    // Handshakes complete but data gets no answer, so the tunnel flips HandshakeFailure → Healthy
+    // every ~16 s and the failure-recovery episode never reaches its bounce. A bounce gives the
+    // tunnel a new socket, so a new path through the NAT, like turning the tunnel off and on.
+    private suspend fun runStalledTrafficJob() {
+        val detector = StalledTrafficDetector()
+        val clock = TimeSource.Monotonic.markNow()
+        var stallBounces = 0
+        var lastStallBounce: TimeMark? = null
+        host.observe().collect { snap ->
+            val nowMs = clock.elapsedNow().inWholeMilliseconds
+            if (!detector.onSnapshot(snap.quickRecoveryCount, snap.transportHealthy, nowMs)) {
+                return@collect
+            }
+            if (!snap.recovery.seamlessRecovery || snap.bootstrapPending || !snap.deviceAwake) {
+                return@collect
+            }
+            val sinceLast = lastStallBounce?.elapsedNow()
+            // A stall that a bounce did not fix is likely on the server side, so back off
+            if (sinceLast != null && sinceLast > STALL_BUDGET_RESET) stallBounces = 0
+            val cooldown =
+                if (stallBounces < MAX_QUICK_STALL_BOUNCES) STALL_BOUNCE_COOLDOWN
+                else EXHAUSTED_RETRY_INTERVAL
+            if (sinceLast != null && sinceLast < cooldown) return@collect
+
+            log.i {
+                "Stalled traffic: handshakes complete but no data comes back for tunnel $tunnelId, bouncing"
+            }
+            detector.reset()
+            if (tryFullTunnelBounce(snap.recovery.dynamicDnsRecovery)) {
+                stallBounces++
+                lastStallBounce = TimeSource.Monotonic.markNow()
             }
         }
     }
@@ -878,6 +916,15 @@ internal class TunnelRecovery(
 
         /** Retry interval once the quick bounce attempts are used up */
         val EXHAUSTED_RETRY_INTERVAL = 5.minutes
+
+        /** Least time between two bounces for stalled traffic */
+        val STALL_BOUNCE_COOLDOWN = 60.seconds
+
+        /** Stall bounces at the short cooldown before falling back to [EXHAUSTED_RETRY_INTERVAL] */
+        const val MAX_QUICK_STALL_BOUNCES = 3
+
+        /** A stall this long after the last stall bounce starts with a fresh budget */
+        val STALL_BUDGET_RESET = 10.minutes
 
         val IDLE_RECOVERY =
             Tunnel.Feature.Recovery(seamlessRecovery = false, dynamicDnsRecovery = false)
