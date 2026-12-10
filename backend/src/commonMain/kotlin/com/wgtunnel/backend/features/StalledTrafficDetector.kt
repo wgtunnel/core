@@ -17,14 +17,21 @@ import kotlin.time.Duration.Companion.seconds
  * recoveries land within [window] while the tunnel reads Healthy. It reads them from a counter
  * that only goes up, so a flip too short for a state flow to deliver is still counted. A real
  * outage, where handshakes keep failing, is left to the failure-recovery episode.
+ *
+ * Recoveries less than [minSpacing] apart count as one. Two recoveries a full WireGuard timer
+ * apart mean a fresh handshake completed and still no data came back for another 15 seconds,
+ * which a lossy but working path rarely does: it recovers on the first new handshake. A burst of
+ * flips within a few seconds, as seen while the device switches networks, does not show that.
  */
 internal class StalledTrafficDetector(
     private val window: Duration = DEFAULT_WINDOW,
     private val threshold: Int = DEFAULT_THRESHOLD,
+    private val minSpacing: Duration = DEFAULT_MIN_SPACING,
 ) {
     init {
         require(threshold > 0) { "threshold must be positive" }
         require(window.isPositive()) { "window must be positive" }
+        require(!minSpacing.isNegative()) { "minSpacing must not be negative" }
     }
 
     private val failuresAtMs = ArrayDeque<Long>()
@@ -44,9 +51,13 @@ internal class StalledTrafficDetector(
             previous == null -> Unit
             // A recreated tunnel starts its counter again
             failureCount < previous -> failuresAtMs.clear()
+            // Several recoveries seen at once happened too close together to tell apart, so
+            // they count as one
             failureCount > previous -> {
-                val added = minOf(failureCount - previous, threshold.toLong()).toInt()
-                repeat(added) { failuresAtMs.addLast(nowMs) }
+                val last = failuresAtMs.lastOrNull()
+                if (last == null || nowMs - last >= minSpacing.inWholeMilliseconds) {
+                    failuresAtMs.addLast(nowMs)
+                }
             }
         }
         val cutoff = nowMs - window.inWholeMilliseconds
@@ -64,8 +75,11 @@ internal class StalledTrafficDetector(
     }
 
     companion object {
-        /** WireGuard flags a silent peer every ~16 s, so three flags fit well inside a minute */
+        /** WireGuard flags a silent peer every ~16 s, so two flags fit well inside a minute */
         val DEFAULT_WINDOW = 60.seconds
-        const val DEFAULT_THRESHOLD = 3
+        const val DEFAULT_THRESHOLD = 2
+
+        /** Below the ~16 s WireGuard timer, so two consecutive flags of a stall both count */
+        val DEFAULT_MIN_SPACING = 10.seconds
     }
 }
