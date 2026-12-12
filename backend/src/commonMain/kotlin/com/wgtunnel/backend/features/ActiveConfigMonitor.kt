@@ -23,6 +23,11 @@ internal class ActiveConfigMonitor(
         fun isEnabled(): Boolean
 
         fun interval(): Duration
+
+        fun isInteractive(): Boolean
+
+        /** Suspends until the screen is on. */
+        suspend fun awaitInteractive()
     }
 
     fun start(scope: CoroutineScope): Job = scope.launch {
@@ -70,6 +75,12 @@ internal class ActiveConfigMonitor(
             consecutiveMisses = 0
             host.updateActiveConfig(config, host.getOuterActiveConfig())
             delay(nowInterval)
+            // Stats only feed the UI and notification, so we pause when the screen is off
+            if (!host.isInteractive()) {
+                log.d { "Stats monitor paused for tunnel $tunnelId while the screen is off" }
+                host.awaitInteractive()
+                log.d { "Stats monitor resumed for tunnel $tunnelId" }
+            }
         }
     }
 }

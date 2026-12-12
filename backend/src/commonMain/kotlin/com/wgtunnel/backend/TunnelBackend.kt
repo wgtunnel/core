@@ -1155,6 +1155,12 @@ class TunnelBackend(
                                             ?.intervalSeconds ?: 3
                                     return seconds.seconds
                                 }
+
+                                override fun isInteractive(): Boolean = powerManager.isInteractive()
+
+                                override suspend fun awaitInteractive() {
+                                    powerManager.powerState.first { powerManager.isInteractive() }
+                                }
                             },
                     )
                 monitor.start(this)
