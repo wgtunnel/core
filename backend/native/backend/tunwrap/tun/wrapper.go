@@ -29,6 +29,8 @@ const (
 	maxCacheEntries  = 512
 	noHandleCacheTTL = 30 * time.Second
 	tag              = "WrapperTun"
+	// dotPort is DNS over TLS (TCP) and DNS over QUIC (UDP)
+	dotPort = 853
 )
 
 type cacheEntry struct {
@@ -45,6 +47,7 @@ type WrapperTUN struct {
 	foreignDNSPolicy string
 	suffixes         []string
 	passthroughDNS   map[netip.Addr]struct{}
+	passthroughDoT   map[netip.Addr]struct{}
 
 	dnsSem chan struct{}
 
@@ -64,6 +67,7 @@ func NewWrapperTUN(
 	foreignDnsPolicy string,
 	suffixes []string,
 	passthrough []netip.Addr,
+	passthroughDoT []netip.Addr,
 ) (*WrapperTUN, error) {
 	if dnsEngine == nil {
 		return nil, fmt.Errorf("filtering tun: dns engine is nil")
@@ -79,12 +83,6 @@ func NewWrapperTUN(
 			return nil, fmt.Errorf("filtering tun: invalid fake DNS v6 %q", fakeDNSv6)
 		}
 	}
-	pass := make(map[netip.Addr]struct{}, len(passthrough))
-	for _, a := range passthrough {
-		if a.IsValid() {
-			pass[a] = struct{}{}
-		}
-	}
 	sfx := append([]string(nil), suffixes...)
 	return &WrapperTUN{
 		realTUN:          real,
@@ -93,7 +91,8 @@ func NewWrapperTUN(
 		fakeDNSv6:        v6, // zero Addr if unused — IsValid() == false
 		foreignDNSPolicy: foreignDnsPolicy,
 		suffixes:         sfx,
-		passthroughDNS:   pass,
+		passthroughDNS:   addrSet(passthrough),
+		passthroughDoT:   addrSet(passthroughDoT),
 		dnsSem:           make(chan struct{}, maxInFlightDNS),
 		cache:            make(map[string]cacheEntry),
 	}, nil
@@ -164,6 +163,15 @@ func (f *WrapperTUN) handleDNSIfNeeded(packet []byte) bool {
 	}
 
 	policy := normalizeForeignDNSPolicy(f.foreignDNSPolicy)
+
+	// DoT (TCP) and DoQ (UDP) can't be redirected, Block drops them except our own DoT upstream
+	if p.DstPort == dotPort && (p.Protocol == 6 || p.Protocol == 17) {
+		if policy != "drop" {
+			return false
+		}
+		_, ours := f.passthroughDoT[p.DstIP]
+		return !ours
+	}
 
 	// TCP/53 Prefer not blocking suffix-matched names, otherwise
 	// apply foreign policy by destination
@@ -508,6 +516,16 @@ func (f *WrapperTUN) writeDNSResponse(orig *parsedPacket, resp *dns.Msg, name st
 	}
 	// Disable logging for domain names for now
 	//log.Debug(tag, "dns: replied %s (%d bytes)", name, len(outPacket))
+}
+
+func addrSet(addrs []netip.Addr) map[netip.Addr]struct{} {
+	set := make(map[netip.Addr]struct{}, len(addrs))
+	for _, a := range addrs {
+		if a.IsValid() {
+			set[a] = struct{}{}
+		}
+	}
+	return set
 }
 
 // normalizeForeignDNSPolicy maps Kotlin/native wire values to allow|drop|redirect.

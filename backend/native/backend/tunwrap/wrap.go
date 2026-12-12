@@ -60,9 +60,12 @@ func MaybeWrapTUNDial(base tun.Device, dnsConfigJSON string, dial DialContextFun
 	}
 
 	// Setting to prevent repeat hijacking of plain tunnel dns for the configured addresses
-	var passthrough []netip.Addr
-	if cfg.DefaultTransport == "plain" {
+	var passthrough, passthroughDoT []netip.Addr
+	switch cfg.DefaultTransport {
+	case "plain":
 		passthrough = wrap.UpstreamIPs(cfg.Upstream)
+	case "dot":
+		passthroughDoT = wrap.UpstreamIPs(cfg.Upstream)
 	}
 
 	ft, err := wrap.NewWrapperTUN(
@@ -73,6 +76,7 @@ func MaybeWrapTUNDial(base tun.Device, dnsConfigJSON string, dial DialContextFun
 		cfg.ForeignDNSPolicy,
 		cfg.LocalSuffixes,
 		passthrough,
+		passthroughDoT,
 	)
 	if err != nil {
 		_ = engine.Close()
