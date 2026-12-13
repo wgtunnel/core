@@ -319,7 +319,7 @@ func (t *Transport) discover(ctx context.Context, prev *selection, recheck bool)
 	known := make(map[Designation]transport.Transport)
 	if prev != nil {
 		for _, c := range prev.ups {
-			known[c.d] = c.up
+			known[t.key(c.d)] = c.up
 		}
 	}
 	// checked holds the designations probed in this run, nil when unusable.
@@ -327,13 +327,14 @@ func (t *Transport) discover(ctx context.Context, prev *selection, recheck bool)
 	var checkedMu sync.Mutex
 	checked := make(map[Designation]transport.Transport)
 	check := func(d Designation) transport.Transport {
+		k := t.key(d)
 		checkedMu.Lock()
-		up, ok := checked[d]
+		up, ok := checked[k]
 		checkedMu.Unlock()
 		if ok {
 			return up
 		}
-		up = known[d]
+		up = known[k]
 		if up == nil {
 			up = t.upstream(d)
 		}
@@ -342,13 +343,13 @@ func (t *Transport) discover(ctx context.Context, prev *selection, recheck bool)
 		cancel()
 		if err != nil {
 			log.Debug(tag, "%s not usable: %v", d, err)
-			if known[d] == nil {
+			if known[k] == nil {
 				_ = up.Close()
 			}
 			up = nil
 		}
 		checkedMu.Lock()
-		checked[d] = up
+		checked[k] = up
 		checkedMu.Unlock()
 		return up
 	}
@@ -404,7 +405,7 @@ func (t *Transport) discover(ctx context.Context, prev *selection, recheck bool)
 	var offered []Designation
 	for _, ds := range byResolver {
 		for _, d := range ds {
-			if !slices.Contains(offered, d) {
+			if !slices.ContainsFunc(offered, func(o Designation) bool { return t.key(o) == t.key(d) }) {
 				offered = append(offered, d)
 			}
 		}
@@ -483,6 +484,16 @@ func (t *Transport) checkAll(ds []Designation, check func(Designation) transport
 
 func (t *Transport) pinned() bool { return t.ServerName != "" }
 
+// key identifies a designation for checking. With an expected name the
+// designating resolver plays no part in the check, so the same server
+// offered by several resolvers is one entry.
+func (t *Transport) key(d Designation) Designation {
+	if t.pinned() {
+		d.Resolver = netip.Addr{}
+	}
+	return d
+}
+
 // accepted drops designations other than the pinned server, if there is one.
 func (t *Transport) accepted(found []Designation) []Designation {
 	if !t.pinned() {
@@ -531,8 +542,13 @@ func (t *Transport) Upstream() status.Upstream {
 		return up
 	}
 	up := status.Upstream{Discovery: "none"}
-	if !cur.answered {
+	switch {
+	case !cur.answered:
 		up.Discovery = "unreachable"
+	case t.pinned():
+		// Not offered, or offered without a certificate valid for the name.
+		up.Discovery = "expected_name_unavailable"
+		up.Server = t.ServerName
 	}
 	if !t.pinned() {
 		up.Protocol = "plain"

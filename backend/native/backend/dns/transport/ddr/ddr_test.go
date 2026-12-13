@@ -579,3 +579,44 @@ func settled(t *testing.T, tr *Transport) {
 	}
 	t.Fatal("discovery did not finish")
 }
+
+// With an expected name, a server designated by several resolvers is checked
+// once.
+func TestExpectedNameChecksEachServerOnce(t *testing.T) {
+	srv, addr, hits := dohServer(t)
+	plainA := designating(t, record(addr))
+	plainB := designating(t, record(addr))
+	tr := New([]Resolver{
+		{Addr: netip.MustParseAddr("192.0.2.1"), Plain: plainA},
+		{Addr: netip.MustParseAddr("192.0.2.2"), Plain: plainB},
+	}, plainA, nil)
+	tr.RootCAs = roots(srv)
+	tr.ServerName = "example.com"
+	defer tr.Close()
+	waitFor(t, tr, viaDoH)
+	settled(t, tr)
+
+	tr.mu.Lock()
+	n := len(tr.cur.ups)
+	tr.mu.Unlock()
+	if n != 1 {
+		t.Errorf("list holds %d entries for one server, want 1", n)
+	}
+	if got := hits.Load(); got > 2 {
+		t.Errorf("server probed %d times, want one probe and the query", got-1)
+	}
+	if up := tr.Upstream(); up.Discovery != "expected_name" {
+		t.Errorf("discovery = %q", up.Discovery)
+	}
+}
+
+func TestExpectedNameUnavailableStatus(t *testing.T) {
+	tr := newTransport("127.0.0.1", designating(t), nil)
+	tr.ServerName = "dns.example.com"
+	defer tr.Close()
+	_ = exchangeErr(tr)
+	up := tr.Upstream()
+	if up.Discovery != "expected_name_unavailable" || up.Server != "dns.example.com" || up.Protocol != "" {
+		t.Errorf("status = %+v", up)
+	}
+}

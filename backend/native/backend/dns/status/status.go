@@ -39,7 +39,7 @@ type Upstream struct {
 	Security string `json:"security,omitempty"`
 	// Discovery says how an automatically discovered server was accepted,
 	// or why there is none: verified, expected_name, opportunistic, none,
-	// unreachable or pending.
+	// expected_name_unavailable, unreachable or pending.
 	Discovery string `json:"discovery,omitempty"`
 }
 

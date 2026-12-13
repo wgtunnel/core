@@ -38,6 +38,8 @@ data class TunnelDnsStatus(
         @SerialName("opportunistic") OPPORTUNISTIC,
         // The DNS servers answered, without an encrypted server that can be used
         @SerialName("none") NONE,
+        // The expected server name was not offered, or not with a valid certificate
+        @SerialName("expected_name_unavailable") EXPECTED_NAME_UNAVAILABLE,
         // No DNS server could be asked
         @SerialName("unreachable") UNREACHABLE,
         @SerialName("pending") PENDING,
