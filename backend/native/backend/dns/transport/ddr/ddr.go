@@ -1,10 +1,12 @@
 // Package ddr upgrades plain DNS to the encrypted resolver the plain one
 // designates, using Discovery of Designated Resolvers (RFC 9462).
 //
-// The plain resolvers are asked for _dns.resolver.arpa SVCB. The first
-// designation that connects and passes the RFC's certificate check carries
-// all queries from then on. With none, queries stay on plain DNS to the same
-// resolvers, which is what they would have used without this transport.
+// The plain resolvers are asked for _dns.resolver.arpa SVCB. Every
+// designation that connects and passes the RFC's certificate check goes into
+// a list ordered by the resolver's place in the tunnel's DNS line, then by
+// SVCB priority. Queries use the first and move down the list on failure;
+// rediscovery moves them back up. With none, queries stay on plain DNS to the
+// same resolvers, which is what they would have used without this transport.
 //
 // The designation comes over plain DNS, so the RFC's checks are the only
 // thing vouching for it. ServerName replaces them with a name the user
@@ -18,9 +20,10 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -49,10 +52,13 @@ const (
 	discoverTimeout = 15 * time.Second
 	queryTimeout    = 3 * time.Second
 	probeTimeout    = 2 * time.Second
-	// maxProbes bounds the designations tried in one discovery.
-	maxProbes = 6
-	// maxFailures is how many queries in a row may fail before the
-	// designation is checked again.
+	// maxFastProbes bounds the designations tried before the first answer is
+	// used, maxProbes those checked for the full list.
+	maxFastProbes = 3
+	maxProbes     = 16
+	probeParallel = 4
+	// maxFailures is how many queries in a row may fail on every server of
+	// the list before discovery runs again.
 	maxFailures = 3
 )
 
@@ -66,7 +72,8 @@ type Resolver struct {
 }
 
 type Transport struct {
-	// Resolvers are asked for designations, in order.
+	// Resolvers are asked for designations. Their order is the order of
+	// preference, as in the tunnel's DNS line.
 	Resolvers []Resolver
 	// Fallback carries queries while there is no designated resolver.
 	Fallback transport.Transport
@@ -80,20 +87,64 @@ type Transport struct {
 
 	mu       sync.Mutex
 	cur      *selection
-	running  chan struct{} // closed when the discovery in flight ends
+	ready    chan struct{} // closed once a first selection exists
+	running  bool
 	failures int
 	closed   bool
 	cancel   context.CancelFunc
 	now      func() time.Time
 }
 
-// selection is the outcome of one discovery. up is nil for plain DNS.
+// candidate is one designated resolver at one address, checked to work.
+type candidate struct {
+	d  Designation
+	up transport.Transport
+}
+
+// selection is the outcome of one discovery: the working designated
+// resolvers, most preferred first. Queries stay on the one at cur and move
+// down the list when it fails, discovery moves them back up. An empty list
+// means plain DNS.
 type selection struct {
-	d       Designation
-	up      transport.Transport
+	ups     []*candidate
+	cur     atomic.Int32
 	expires time.Time
+	// offered is every designation considered, to notice when it changes.
+	offered []Designation
 	// answered is false when no plain resolver could be asked.
 	answered bool
+}
+
+func (s *selection) current() *candidate {
+	if len(s.ups) == 0 {
+		return nil
+	}
+	return s.ups[s.cur.Load()]
+}
+
+// exchange tries the servers of the list from the current one on, and stays
+// on the first that answers.
+func (s *selection) exchange(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
+	n := len(s.ups)
+	start := int(s.cur.Load())
+	var lastErr error
+	for k := range n {
+		i := (start + k) % n
+		actx, cancel := transport.PerAttemptContext(ctx, n-k)
+		resp, err := s.ups[i].up.Exchange(actx, msg)
+		cancel()
+		if err == nil {
+			if i != start && s.cur.CompareAndSwap(int32(start), int32(i)) {
+				log.Debug(tag, "%s failed, moved to %s", s.ups[start].d, s.ups[i].d)
+			}
+			return resp, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
 }
 
 func New(resolvers []Resolver, fallback transport.Transport, dial DialFunc) *Transport {
@@ -107,20 +158,20 @@ func (t *Transport) Exchange(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 	if err != nil {
 		return nil, err
 	}
-	if sel.up == nil {
+	if len(sel.ups) == 0 {
 		if t.pinned() {
 			return nil, fmt.Errorf("ddr: no usable designated resolver named %s", t.ServerName)
 		}
 		return t.Fallback.Exchange(ctx, msg)
 	}
-	resp, err := sel.up.Exchange(ctx, msg)
+	resp, err := sel.exchange(ctx, msg)
 	t.report(sel, err)
 	return resp, err
 }
 
-// selection returns the current upstream. The first caller starts discovery
-// and everyone waits for it, so nothing is sent in plain before the answer is
-// known. Later discoveries run in the background behind the current upstream.
+// selection returns the current one. The first caller starts discovery and
+// waits for its first usable result, so nothing is sent in plain before the
+// answer is known. Later discoveries run in the background behind it.
 func (t *Transport) selection(ctx context.Context) (*selection, error) {
 	t.mu.Lock()
 	if t.closed {
@@ -136,11 +187,11 @@ func (t *Transport) selection(ctx context.Context) (*selection, error) {
 		return cur, nil
 	}
 	t.startLocked()
-	done := t.running
+	ready := t.ready
 	t.mu.Unlock()
 
 	select {
-	case <-done:
+	case <-ready:
 	case <-ctx.Done():
 		return nil, fmt.Errorf("ddr: discovery: %w", ctx.Err())
 	}
@@ -153,43 +204,61 @@ func (t *Transport) selection(ctx context.Context) (*selection, error) {
 }
 
 func (t *Transport) startLocked() {
-	if t.running != nil {
+	if t.running {
 		return
 	}
-	done := make(chan struct{})
-	t.running = done
+	t.running = true
+	if t.cur == nil && t.ready == nil {
+		t.ready = make(chan struct{})
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), discoverTimeout)
 	t.cancel = cancel
 	prev := t.cur
-	// A designation that has been failing has to prove itself again.
-	trusted := t.failures < maxFailures
+	// After repeated failures every server has to prove itself again.
+	recheck := t.failures >= maxFailures
 
 	go func() {
 		defer cancel()
-		next := t.discover(ctx, prev, trusted)
-
+		t.discover(ctx, prev, recheck)
 		t.mu.Lock()
-		var drop transport.Transport
-		switch {
-		case t.closed:
-			drop = next.up
-		default:
-			if prev != nil && prev.up != next.up {
-				drop = prev.up
-			}
-			t.cur = next
-			t.failures = 0
-		}
-		t.running = nil
+		t.running = false
 		t.mu.Unlock()
-		close(done)
-		if drop != nil {
-			_ = drop.Close()
-		}
 	}()
 }
 
-// report counts failed queries, enough of them in a row expire the selection.
+// publish makes next the current selection and closes the transports of the
+// one it replaces that next does not carry over.
+func (t *Transport) publish(next *selection) {
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		closeAll(next.ups, nil)
+		return
+	}
+	prev := t.cur
+	t.cur = next
+	t.failures = 0
+	if t.ready != nil {
+		close(t.ready)
+		t.ready = nil
+	}
+	t.mu.Unlock()
+	if prev != nil {
+		closeAll(prev.ups, next.ups)
+	}
+}
+
+// closeAll closes the transports in ups that keep does not hold.
+func closeAll(ups, keep []*candidate) {
+	for _, c := range ups {
+		if !slices.ContainsFunc(keep, func(k *candidate) bool { return k.up == c.up }) {
+			_ = c.up.Close()
+		}
+	}
+}
+
+// report counts queries that failed on every server, enough of them in a row
+// expire the selection.
 func (t *Transport) report(sel *selection, err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -209,17 +278,14 @@ func (t *Transport) report(sel *selection, err error) {
 	}
 }
 
-// discover asks all resolvers at once and goes through their answers as they
-// arrive, stopping at the first designation that works. A resolver that is
-// down or slow then costs nothing once another has delivered.
-func (t *Transport) discover(ctx context.Context, prev *selection, trustPrev bool) *selection {
-	var (
-		offered  int
-		probes   int
-		answered bool
-	)
+// discover asks all resolvers at once. On a first run, the first designation
+// that works is used as soon as it is found. Then every designation offered
+// is checked and the working ones become the list, in order of preference:
+// the resolver's place in the DNS line first, then the SVCB priority within
+// what that resolver published.
+func (t *Transport) discover(ctx context.Context, prev *selection, recheck bool) {
 	type answer struct {
-		r     Resolver
+		idx   int
 		found []Designation
 		ttl   time.Duration
 		err   error
@@ -227,72 +293,177 @@ func (t *Transport) discover(ctx context.Context, prev *selection, trustPrev boo
 	qctx, cancelQueries := context.WithTimeout(ctx, queryTimeout)
 	defer cancelQueries()
 	answers := make(chan answer, len(t.Resolvers))
-	for _, r := range t.Resolvers {
+	for i, r := range t.Resolvers {
 		go func() {
 			found, ttl, err := discover(qctx, r.Plain, r.Addr)
-			answers <- answer{r, found, ttl, err}
+			answers <- answer{i, found, ttl, err}
 		}()
 	}
+
+	// Transports already working, kept so their connections are reused.
+	known := make(map[Designation]transport.Transport)
+	if prev != nil {
+		for _, c := range prev.ups {
+			known[c.d] = c.up
+		}
+	}
+	// checked holds the designations probed in this run, nil when unusable.
+	// Probes run concurrently, see checkAll.
+	var checkedMu sync.Mutex
+	checked := make(map[Designation]transport.Transport)
+	check := func(d Designation) transport.Transport {
+		checkedMu.Lock()
+		up, ok := checked[d]
+		checkedMu.Unlock()
+		if ok {
+			return up
+		}
+		up = known[d]
+		if up == nil {
+			up = t.upstream(d)
+		}
+		pctx, cancel := context.WithTimeout(ctx, probeTimeout)
+		err := probe(pctx, up)
+		cancel()
+		if err != nil {
+			log.Debug(tag, "%s not usable: %v", d, err)
+			if known[d] == nil {
+				_ = up.Close()
+			}
+			up = nil
+		}
+		checkedMu.Lock()
+		checked[d] = up
+		checkedMu.Unlock()
+		return up
+	}
+
+	var (
+		byResolver = make([][]Designation, len(t.Resolvers))
+		ttl        time.Duration
+		answered   bool
+		fast       = prev == nil
+		fastUp     transport.Transport
+	)
 	for range t.Resolvers {
+		var a answer
+		select {
+		case a = <-answers:
+		case <-ctx.Done():
+		}
 		if ctx.Err() != nil {
 			break
 		}
-		a := <-answers
-		r, found, ttl, err := a.r, a.found, a.ttl, a.err
-		if err != nil {
-			log.Debug(tag, "resolver %s: %v", r.Addr, err)
+		if a.err != nil {
+			log.Debug(tag, "resolver %s: %v", t.Resolvers[a.idx].Addr, a.err)
 			continue
 		}
 		answered = true
-		found = t.accepted(found)
-		offered += len(found)
-		// Designations on the resolver's own address first: they need nothing
-		// the plain resolver did not already have. Priority order is kept within.
-		sort.SliceStable(found, func(i, j int) bool {
-			return found[i].Opportunistic() && !found[j].Opportunistic()
-		})
-		expires := t.now().Add(min(max(ttl, minTTL), maxTTL))
-
-		if prev != nil && prev.up != nil && trustPrev {
-			for _, d := range found {
-				if d == prev.d {
-					return &selection{d: prev.d, up: prev.up, expires: expires, answered: true}
-				}
-			}
+		byResolver[a.idx] = t.accepted(a.found)
+		if a.ttl > 0 && (ttl == 0 || a.ttl < ttl) {
+			ttl = a.ttl
 		}
-
-		for _, d := range found {
-			if probes == maxProbes || ctx.Err() != nil {
+		if !fast {
+			continue
+		}
+		// Nothing resolves yet: use the first designation that works now,
+		// the list below settles on the preferred one.
+		for i, d := range byResolver[a.idx] {
+			if i == maxFastProbes {
 				break
 			}
-			probes++
-			up := t.upstream(d)
-			pctx, cancel := context.WithTimeout(ctx, probeTimeout)
-			err := probe(pctx, up)
-			cancel()
-			if err == nil {
-				log.Debug(tag, "using %s (%s), designated by %s", d, t.mode(d), d.Resolver)
-				return &selection{d: d, up: up, expires: expires, answered: true}
+			if up := check(d); up != nil {
+				log.Debug(tag, "using %s (%s) while the others are checked", d, t.mode(d))
+				t.publish(&selection{
+					ups:      []*candidate{{d, up}},
+					expires:  t.now().Add(discoverTimeout),
+					answered: true,
+				})
+				fast = false
+				fastUp = up
+				break
 			}
-			log.Debug(tag, "%s not usable: %v", d, err)
-			_ = up.Close()
 		}
+	}
+
+	var offered []Designation
+	for _, ds := range byResolver {
+		for _, d := range ds {
+			if !slices.Contains(offered, d) {
+				offered = append(offered, d)
+			}
+		}
+	}
+	expires := t.now().Add(min(max(ttl, minTTL), maxTTL))
+
+	// The same offer, still on its preferred server: nothing to re-check.
+	if prev != nil && !recheck && len(prev.ups) > 0 && prev.cur.Load() == 0 && slices.Equal(prev.offered, offered) {
+		next := &selection{ups: prev.ups, expires: expires, offered: offered, answered: true}
+		t.publish(next)
+		return
+	}
+
+	if len(offered) > maxProbes {
+		offered = offered[:maxProbes]
+	}
+	ups := t.checkAll(offered, check)
+	// Working transports left out of the list. Ones the previous selection
+	// or the early one held are closed when the new one replaces them.
+	defer func() {
+		for d, up := range checked {
+			if up != nil && up != fastUp && known[d] == nil &&
+				!slices.ContainsFunc(ups, func(c *candidate) bool { return c.up == up }) {
+				_ = up.Close()
+			}
+		}
+	}()
+
+	if len(ups) > 0 {
+		log.Debug(tag, "using %s (%s), designated by %s, %d more in reserve", ups[0].d, t.mode(ups[0].d), ups[0].d.Resolver, len(ups)-1)
+		t.publish(&selection{ups: ups, expires: expires, offered: offered, answered: true})
+		return
 	}
 
 	outcome := "staying on plain DNS"
 	if t.pinned() {
 		outcome = "DNS fails until " + t.ServerName + " is designated"
 	}
-	if !answered {
+	switch {
+	case !answered:
 		log.Debug(tag, "no resolver answered, retry in %s", unreachableRetry)
-		return &selection{expires: t.now().Add(unreachableRetry)}
+		t.publish(&selection{expires: t.now().Add(unreachableRetry)})
+	case t.pinned():
+		log.Debug(tag, "no usable designated resolver (%d offered), %s, retry in %s", len(offered), outcome, retryAfter)
+		t.publish(&selection{expires: t.now().Add(retryAfter), offered: offered, answered: true})
+	default:
+		log.Debug(tag, "no usable designated resolver (%d offered), %s", len(offered), outcome)
+		t.publish(&selection{expires: t.now().Add(noneTTL), offered: offered, answered: true})
 	}
-	if t.pinned() {
-		log.Debug(tag, "no usable designated resolver (%d offered), %s, retry in %s", offered, outcome, retryAfter)
-		return &selection{expires: t.now().Add(retryAfter), answered: true}
+}
+
+// checkAll probes the designations a few at a time and returns the working
+// ones in the order given.
+func (t *Transport) checkAll(ds []Designation, check func(Designation) transport.Transport) []*candidate {
+	results := make([]transport.Transport, len(ds))
+	sem := make(chan struct{}, probeParallel)
+	var wg sync.WaitGroup
+	for i, d := range ds {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			results[i] = check(d)
+		}()
 	}
-	log.Debug(tag, "no usable designated resolver (%d offered), %s", offered, outcome)
-	return &selection{expires: t.now().Add(noneTTL), answered: true}
+	wg.Wait()
+	var ups []*candidate
+	for i, up := range results {
+		if up != nil {
+			ups = append(ups, &candidate{ds[i], up})
+		}
+	}
+	return ups
 }
 
 func (t *Transport) pinned() bool { return t.ServerName != "" }
@@ -328,16 +499,16 @@ func (t *Transport) Upstream() status.Upstream {
 	cur := t.cur
 	t.mu.Unlock()
 
-	switch {
-	case cur == nil:
+	if cur == nil {
 		return status.Upstream{Discovery: "pending"}
-	case cur.up != nil:
+	}
+	if c := cur.current(); c != nil {
 		up := status.Upstream{
-			Protocol:  cur.d.Proto,
-			Server:    cur.d.Target,
-			Address:   cur.d.Addr.String(),
+			Protocol:  c.d.Proto,
+			Server:    c.d.Target,
+			Address:   c.d.Addr.String(),
 			Security:  status.Authenticated,
-			Discovery: t.mode(cur.d),
+			Discovery: t.mode(c.d),
 		}
 		if up.Discovery == "opportunistic" {
 			up.Security = status.Opportunistic
@@ -389,13 +560,17 @@ func (t *Transport) Close() error {
 	cur := t.cur
 	t.cur = nil
 	cancel := t.cancel
+	if t.ready != nil {
+		close(t.ready)
+		t.ready = nil
+	}
 	t.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
-	if cur != nil && cur.up != nil {
-		_ = cur.up.Close()
+	if cur != nil {
+		closeAll(cur.ups, nil)
 	}
 	for _, r := range t.Resolvers {
 		_ = r.Plain.Close()

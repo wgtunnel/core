@@ -80,8 +80,19 @@ func designating(t *testing.T, records ...string) *fakePlain {
 // and example.com. Answers carry marker 192.0.2.99.
 func dohServer(t *testing.T) (*httptest.Server, netip.AddrPort, *atomic.Int32) {
 	t.Helper()
+	return markedServer(t, viaDoH, nil)
+}
+
+// markedServer is dohServer answering with marker, and failing every query
+// while down is set.
+func markedServer(t *testing.T, marker string, down *atomic.Bool) (*httptest.Server, netip.AddrPort, *atomic.Int32) {
+	t.Helper()
 	var hits atomic.Int32
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down != nil && down.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		q := new(dns.Msg)
 		if r.URL.Path != "/dns-query" || q.Unpack(body) != nil {
@@ -89,7 +100,7 @@ func dohServer(t *testing.T) (*httptest.Server, netip.AddrPort, *atomic.Int32) {
 			return
 		}
 		hits.Add(1)
-		a, _ := dns.NewRR(q.Question[0].Name + " 60 IN A 192.0.2.99")
+		a, _ := dns.NewRR(q.Question[0].Name + " 60 IN A " + marker)
 		out, _ := reply(q, a).Pack()
 		w.Header().Set("Content-Type", "application/dns-message")
 		_, _ = w.Write(out)
@@ -184,8 +195,10 @@ func TestOpportunisticSkipsPublicResolver(t *testing.T) {
 	}
 }
 
-func record(addr netip.AddrPort) string {
-	return `_dns.resolver.arpa. 60 IN SVCB 1 example.com. alpn=h2 port=` +
+func record(addr netip.AddrPort) string { return recordPrio(1, addr) }
+
+func recordPrio(prio int, addr netip.AddrPort) string {
+	return `_dns.resolver.arpa. 60 IN SVCB ` + strconv.Itoa(prio) + ` example.com. alpn=h2 port=` +
 		strconv.Itoa(int(addr.Port())) + ` ipv4hint=` + addr.Addr().String() + ` dohpath=/dns-query{?dns}`
 }
 
@@ -430,4 +443,139 @@ func TestSlowFirstResolverDoesNotDelayAnother(t *testing.T) {
 	if d := time.Since(start); d > queryTimeout/2 {
 		t.Errorf("waited %s on the slow resolver", d)
 	}
+}
+
+// waitFor asks until the answer comes from want, or fails after a while.
+func waitFor(t *testing.T, tr *Transport, want string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	got := ""
+	for time.Now().Before(deadline) {
+		if got = ask(t, tr); got == want {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("answers still via %s, want %s", got, want)
+}
+
+const (
+	viaA = "192.0.2.1"
+	viaB = "192.0.2.2"
+)
+
+// The publisher's priority decides between the servers one resolver offers,
+// even when both are on the resolver's own address.
+func TestSVCBPriorityIsHonoured(t *testing.T) {
+	_, a, _ := markedServer(t, viaA, nil)
+	_, b, _ := markedServer(t, viaB, nil)
+	plain := designating(t, recordPrio(2, a), recordPrio(1, b))
+	tr := newTransport("127.0.0.1", plain, x509.NewCertPool())
+	defer tr.Close()
+	waitFor(t, tr, viaB)
+}
+
+// A resolver earlier in the DNS line wins over a later one that answered
+// first, once its servers have been checked.
+func TestDNSLineOrderWinsAfterFastStart(t *testing.T) {
+	_, a, _ := markedServer(t, viaA, nil)
+	_, b, _ := markedServer(t, viaB, nil)
+	slowFirst := designating(t, record(a))
+	inner := slowFirst.answer
+	slowFirst.answer = func(q *dns.Msg) (*dns.Msg, error) {
+		time.Sleep(200 * time.Millisecond)
+		return inner(q)
+	}
+	fastSecond := designating(t, record(b))
+	tr := New([]Resolver{
+		{Addr: netip.MustParseAddr("127.0.0.1"), Plain: slowFirst},
+		{Addr: netip.MustParseAddr("127.0.0.1"), Plain: fastSecond},
+	}, fastSecond, nil)
+	tr.RootCAs = x509.NewCertPool()
+	defer tr.Close()
+
+	if got := ask(t, tr); got != viaB {
+		t.Fatalf("first answer via %s, want the server found first", got)
+	}
+	waitFor(t, tr, viaA)
+}
+
+// When the server in use fails, the next one in the list answers the same
+// query, without a new discovery. A later discovery moves back up once the
+// preferred server works again.
+func TestFailoverAndMoveBack(t *testing.T) {
+	var aDown atomic.Bool
+	_, a, _ := markedServer(t, viaA, &aDown)
+	_, b, _ := markedServer(t, viaB, nil)
+	plain := designating(t, recordPrio(1, a), recordPrio(2, b))
+	tr := newTransport("127.0.0.1", plain, x509.NewCertPool())
+	now := time.Now()
+	var mu sync.Mutex
+	tr.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	defer tr.Close()
+	waitFor(t, tr, viaA)
+	settled(t, tr)
+
+	aDown.Store(true)
+	before := plain.count()
+	if got := ask(t, tr); got != viaB {
+		t.Fatalf("answer via %s after the preferred server failed, want the next one", got)
+	}
+	if plain.count() != before {
+		t.Error("failover ran a new discovery")
+	}
+
+	aDown.Store(false)
+	mu.Lock()
+	now = now.Add(maxTTL)
+	mu.Unlock()
+	waitFor(t, tr, viaA)
+}
+
+// An unchanged offer still on its preferred server is not probed again.
+func TestRefreshWithoutChangeDoesNotProbe(t *testing.T) {
+	_, a, hits := markedServer(t, viaA, nil)
+	plain := designating(t, record(a))
+	tr := newTransport("127.0.0.1", plain, x509.NewCertPool())
+	now := time.Now()
+	var mu sync.Mutex
+	tr.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	defer tr.Close()
+	waitFor(t, tr, viaA)
+	settled(t, tr)
+
+	queriesBefore := plain.count()
+	mu.Lock()
+	now = now.Add(maxTTL)
+	mu.Unlock()
+	hitsBefore := hits.Load()
+	ask(t, tr)
+	deadline := time.Now().Add(5 * time.Second)
+	for plain.count() == queriesBefore && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if plain.count() == queriesBefore {
+		t.Fatal("expired selection was not refreshed")
+	}
+	// The refresh may only add the query asked above.
+	if got := hits.Load() - hitsBefore; got != 1 {
+		t.Errorf("designated server saw %d queries during the refresh, want only the one asked", got)
+	}
+}
+
+// settled waits until no discovery is running, so the full list is in use.
+func settled(t *testing.T, tr *Transport) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		tr.mu.Lock()
+		running := tr.running
+		tr.mu.Unlock()
+		if !running {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("discovery did not finish")
 }
