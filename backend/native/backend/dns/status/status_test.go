@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/wgtunnel/backend/dns/transport"
 )
 
 type fake struct {
@@ -186,5 +187,18 @@ func TestHintsAreReportedAndNotified(t *testing.T) {
 	case <-answered:
 	case <-time.After(2 * time.Second):
 		t.Fatal("OnAnswer not run")
+	}
+}
+
+type slowLink struct{ fake }
+
+func (slowLink) QueryTimeout() time.Duration { return 42 * time.Second }
+
+func TestQueryTimeoutPassesThrough(t *testing.T) {
+	if got := transport.QueryTimeout(Track("doh", &slowLink{}, Upstream{})); got != 42*time.Second {
+		t.Errorf("tracked timeout = %v", got)
+	}
+	if got := transport.QueryTimeout(Track("plain", &fake{}, Upstream{})); got != transport.DefaultQueryTimeout {
+		t.Errorf("default timeout = %v", got)
 	}
 }

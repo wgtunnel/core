@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/miekg/dns"
 	"github.com/wgtunnel/backend/dns/transport"
@@ -285,4 +286,10 @@ func JSON(handle int32) string {
 		return ""
 	}
 	return string(b)
+}
+
+// QueryTimeout passes on the wrapped transport's lookup time, which may
+// follow the link's latency.
+func (t *Tracked) QueryTimeout() time.Duration {
+	return transport.QueryTimeout(t.Transport)
 }

@@ -536,6 +536,20 @@ func (t *Transport) mode(d Designation) string {
 }
 
 // Upstream describes the server in use, for the status shown to the user.
+// QueryTimeout is the current server's lookup time, at least the default so
+// that failing over to the next server keeps a fair share of it.
+func (t *Transport) QueryTimeout() time.Duration {
+	t.mu.Lock()
+	cur := t.cur
+	t.mu.Unlock()
+	if cur != nil {
+		if c := cur.current(); c != nil {
+			return max(transport.QueryTimeout(c.up), transport.DefaultQueryTimeout)
+		}
+	}
+	return transport.DefaultQueryTimeout
+}
+
 func (t *Transport) Upstream() status.Upstream {
 	t.mu.Lock()
 	cur := t.cur
