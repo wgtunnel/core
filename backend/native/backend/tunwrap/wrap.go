@@ -51,10 +51,14 @@ func MaybeWrapTUNDial(base tun.Device, dnsConfigJSON string, dial DialContextFun
 	if err != nil || pathMTU <= 0 {
 		pathMTU = 1280
 	}
-	// Lookups to the upstream resolver must not be hijacked back into the
-	// engine, that would loop through the transport being resolved.
+	// Connections the engine opens itself are exempt from the hijack: lookups
+	// to the upstream resolver would loop through the transport being
+	// resolved, and Block would drop a DoT upstream that has no literal IP.
 	ownFlows := ownflows.New()
-	engine, err := Setup(cfg, local, dial, ownFlows.Wrap(dial), pathMTU)
+	if dial != nil {
+		dial = ownFlows.Wrap(dial)
+	}
+	engine, err := Setup(cfg, local, dial, pathMTU)
 	if err != nil {
 		base.Close()
 		return nil, err

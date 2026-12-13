@@ -174,6 +174,8 @@ func (f *WrapperTUN) handleDNSIfNeeded(packet []byte) bool {
 			return false
 		}
 		_, ours := f.passthroughDoT[p.DstIP]
+		// A DoT upstream given by name, resolved inside the tunnel
+		ours = ours || f.ownFlows.Owns(p.Protocol, p.SrcPort, netip.AddrPortFrom(p.DstIP, p.DstPort))
 		return !ours
 	}
 
