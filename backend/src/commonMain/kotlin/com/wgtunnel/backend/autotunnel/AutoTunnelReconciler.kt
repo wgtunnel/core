@@ -76,6 +76,8 @@ class AutoTunnelReconciler(
     @Volatile private var latest: AutoTunnelSnapshot? = null
     @Volatile private var hasUserOverride = false
     private var lastNetworkKey: String? = null
+    // Last connected network, so dropping to no network and back to it keeps the user override
+    private var lastConnectedKey: String? = null
     private var networkSince: TimeMark = timeSource.markNow()
     private var settled = false
 
@@ -89,6 +91,7 @@ class AutoTunnelReconciler(
         latest = null
         hasUserOverride = false
         lastNetworkKey = null
+        lastConnectedKey = null
         settled = false
         gaveUpOn = null
         job = scope.launch {
@@ -203,11 +206,16 @@ class AutoTunnelReconciler(
                 snapshot.tunnels.any { it.tunnelBssids.isNotEmpty() }
         val key = snapshot.network.fingerprint(bssidAware)
         if (lastNetworkKey != key) {
-            if (hasUserOverride) log.d { "Network changed, clearing user override" }
-            hasUserOverride = false
             lastNetworkKey = key
             networkSince = timeSource.markNow()
             cancelWifiStopWait()
+        }
+        if (
+            snapshot.network.type != AutoTunnelNetworkType.DISCONNECTED && lastConnectedKey != key
+        ) {
+            if (hasUserOverride) log.d { "Network changed, clearing user override" }
+            hasUserOverride = false
+            lastConnectedKey = key
         }
     }
 
