@@ -89,6 +89,23 @@ func releaseKillSwitch(acrossReboot C.int) C.int {
 	return 0
 }
 
+// setKillSwitchAcrossReboot keeps the kill switch's rules through a reboot while it is on, so a
+// crash or power loss can't drop them. Only Windows keeps rules through a reboot.
+//
+//export setKillSwitchAcrossReboot
+func setKillSwitchAcrossReboot(enabled C.int) C.int {
+	fw, err := firewallmgr.Get()
+	if err != nil {
+		log.Error(tag, "Failed to get firewall: %v", err)
+		return -1
+	}
+	if err := fw.SetAcrossReboot(enabled == 1); err != nil {
+		log.Error(tag, "Failed to set kill switch across reboot: %v", err)
+		return -1
+	}
+	return 0
+}
+
 // purgeKillSwitch removes every kill switch rule, including ones an earlier daemon left,
 // along with the system network state its tunnels published. Without the latter, a
 // crashed daemon's macOS service entries keep the network down after the rules go.

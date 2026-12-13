@@ -326,10 +326,17 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
                         setMetered(tunnel.isMetered)
                     }
 
-                    config.`interface`.includedApplications?.forEach { addAllowedApplication(it) }
-                    config.`interface`.excludedApplications?.forEach {
-                        addDisallowedApplication(it)
+                    // FakeDNS upstreams are bound to this VPN from our own process, which Android
+                    // only allows when we are inside it
+                    val included = config.`interface`.includedApplications.orEmpty()
+                    if (included.isNotEmpty()) {
+                        (if (fakeDns) included + packageName else included).distinct().forEach {
+                            addAllowedApplication(it)
+                        }
                     }
+                    config.`interface`.excludedApplications
+                        ?.filterNot { fakeDns && it == packageName }
+                        ?.forEach { addDisallowedApplication(it) }
 
                     var hasIpv4 = false
                     var hasIpv6 = false

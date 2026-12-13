@@ -28,6 +28,9 @@ interface VpnRuntime {
     // it failed.
     suspend fun refreshInPlace(handle: Int, config: Config): Boolean = false
 
+    /** Changes a running tunnel's MTU without restarting it. False where unsupported or failed. */
+    fun setMtu(handle: Int, mtu: Int): Boolean = false
+
     companion object {
         const val HEV_BRIDGE_TRAFFIC_TAG = 0xF00D
     }

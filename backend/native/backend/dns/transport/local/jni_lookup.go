@@ -20,7 +20,7 @@ import (
 )
 
 func jniLookupOnUnderlayNetwork(ctx context.Context, network, host string) ([]netip.Addr, error) {
-	log.Debug("LocalDNS", "jni fallback host=%s family=%s", host, network)
+	log.Debug("LocalDNS", "jni fallback host=%s family=%s", log.RedactName(host), network)
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()

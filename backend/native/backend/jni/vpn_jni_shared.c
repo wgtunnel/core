@@ -7,10 +7,13 @@
 extern void stopVpn(int handle);
 extern char *getVpnConfig(int handle);
 extern char *version(void);
+extern void setPacketTtl(int ttl);
 extern int startVpn(int handle, struct go_string ifname, int tun_fd,
                   struct go_string config, struct go_string dnsconfig,
                   struct go_string uapipath, struct go_string outerconfig);
 extern int updateVpnTunnelPeers(int handle, struct go_string config);
+extern char *getOuterConfig(int handle);
+extern int updateOuterPeers(int handle, struct go_string config);
 extern int32_t allocateTunnelHandle(void);
 extern void releaseTunnelHandle(int32_t handle);
 
@@ -271,6 +274,14 @@ Java_com_wgtunnel_backend_VpnBackend_version(JNIEnv *env, jclass c)
     return ret;
 }
 
+JNIEXPORT void JNICALL
+Java_com_wgtunnel_backend_VpnBackend_setPacketTtl(JNIEnv *env, jclass c, jint ttl)
+{
+    (void)env;
+    (void)c;
+    setPacketTtl((int)ttl);
+}
+
 JNIEXPORT jint JNICALL
 Java_com_wgtunnel_backend_VpnBackend_updateTunnelPeers(
         JNIEnv *env, jclass c, jint handle, jstring settings)
@@ -282,6 +293,37 @@ Java_com_wgtunnel_backend_VpnBackend_updateTunnelPeers(
 
     set_g = jstring_to_go(env, settings, &set_p);
     ret = updateVpnTunnelPeers((int)handle, set_g);
+    release_jstring(env, settings, set_p);
+    return (jint)ret;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_wgtunnel_backend_VpnBackend_getOuterConfig(JNIEnv *env, jclass c, jint handle)
+{
+    char *config;
+    jstring ret;
+    (void)c;
+
+    config = getOuterConfig((int)handle);
+    if (config == NULL) {
+        return NULL;
+    }
+    ret = (*env)->NewStringUTF(env, config);
+    free(config);
+    return ret;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_wgtunnel_backend_VpnBackend_updateOuterPeers(
+        JNIEnv *env, jclass c, jint handle, jstring settings)
+{
+    const char *set_p = NULL;
+    struct go_string set_g;
+    int ret;
+    (void)c;
+
+    set_g = jstring_to_go(env, settings, &set_p);
+    ret = updateOuterPeers((int)handle, set_g);
     release_jstring(env, settings, set_p);
     return (jint)ret;
 }

@@ -220,7 +220,42 @@ func (r *Resolved) LinkDNS(ctx context.Context, ifIndex int) ([]netip.Addr, erro
 	if err != nil {
 		return nil, err
 	}
+	return entryAddrs(entries), nil
+}
 
+// GlobalDNS returns the servers set in resolved.conf, or its fallback servers when none
+// are set. Both apply to every link that has no DNS of its own.
+func (r *Resolved) GlobalDNS(ctx context.Context) ([]netip.Addr, error) {
+	for _, prop := range []string{"DNS", "FallbackDNS"} {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		variant, err := r.obj.GetProperty(resolvedManagerIF + "." + prop)
+		if err != nil {
+			return nil, fmt.Errorf("resolved: %s property: %w", prop, err)
+		}
+		var entries []struct {
+			IfIndex int32
+			Family  int32
+			Address []byte
+		}
+		if err := dbus.Store([]interface{}{variant.Value()}, &entries); err != nil {
+			return nil, fmt.Errorf("resolved: %s property: %w", prop, err)
+		}
+		global := make([]dnsPropEntry, 0, len(entries))
+		for _, e := range entries {
+			if e.IfIndex == 0 {
+				global = append(global, dnsPropEntry{Family: e.Family, Address: e.Address})
+			}
+		}
+		if addrs := entryAddrs(global); len(addrs) > 0 {
+			return addrs, nil
+		}
+	}
+	return nil, nil
+}
+
+func entryAddrs(entries []dnsPropEntry) []netip.Addr {
 	out := make([]netip.Addr, 0, len(entries))
 	seen := map[netip.Addr]struct{}{}
 	for _, e := range entries {
@@ -242,7 +277,7 @@ func (r *Resolved) LinkDNS(ctx context.Context, ifIndex int) ([]netip.Addr, erro
 		seen[addr] = struct{}{}
 		out = append(out, addr)
 	}
-	return out, nil
+	return out
 }
 
 func (r *Resolved) LinkDNSHostPorts(ctx context.Context, ifIndex int) ([]string, error) {
@@ -250,11 +285,23 @@ func (r *Resolved) LinkDNSHostPorts(ctx context.Context, ifIndex int) ([]string,
 	if err != nil {
 		return nil, err
 	}
+	return hostPorts(addrs), nil
+}
+
+func (r *Resolved) GlobalDNSHostPorts(ctx context.Context) ([]string, error) {
+	addrs, err := r.GlobalDNS(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return hostPorts(addrs), nil
+}
+
+func hostPorts(addrs []netip.Addr) []string {
 	out := make([]string, 0, len(addrs))
 	for _, a := range addrs {
 		out = append(out, net.JoinHostPort(a.String(), "53"))
 	}
-	return out, nil
+	return out
 }
 
 type dnsPropEntry struct {

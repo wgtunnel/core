@@ -144,6 +144,10 @@ func (r *windowsRouter) Set(c *router.Config) error {
 		log.Debug(tag, "teardown without the adapter: %v", err)
 		r.syncEndpointRoutes(nil, nil)
 	}
+	// Wintun has no MTU of its own to watch, so the engine only learns a new one from here
+	if newC.MTU > 0 && newC.MTU != prevC.MTU && r.nativeTun != nil {
+		r.nativeTun.ForceMTU(newC.MTU)
+	}
 
 	// dns
 	isPrevFull := prevC.HasAnyDefaultRoute()
@@ -578,31 +582,35 @@ func (r *windowsRouter) syncEndpointRoutes(endpoints, tunnelAddrs []netip.Prefix
 		if !gateway.IsValid() || physicalLUID == 0 {
 			// A route via the tunnel itself would loop the endpoint into the
 			// tunnel. Leave any route already installed for it in place.
-			log.Error(tag, "No usable physical gateway to protect peer endpoint %v", prefix.Addr())
+			log.Error(tag, "No usable physical gateway to protect peer endpoint %s", log.RedactIP(prefix.Addr()))
 			continue
 		}
 		wantLUID, wantNextHop := physicalLUID, gateway
 
 		if existing, ok := r.protectedEndpoints[prefix]; ok {
 			if existing.luid == wantLUID && existing.nextHop == wantNextHop {
-				continue // already protected correctly
-			}
-			if err := existing.luid.DeleteRoute(prefix, existing.nextHop); err != nil {
-				log.Debug(tag, "Failed to remove outdated peer endpoint route %v: %v", prefix.Addr(), err)
+				// Windows drops an adapter's routes when it resets, such as for an MTU change,
+				// and the adapter comes back with the same gateway.
+				if _, err := wantLUID.Route(prefix, wantNextHop); err == nil {
+					continue // already protected correctly
+				}
+				log.Debug(tag, "Peer endpoint route %s is gone, adding it back", log.RedactIP(prefix.Addr()))
+			} else if err := existing.luid.DeleteRoute(prefix, existing.nextHop); err != nil {
+				log.Debug(tag, "Failed to remove outdated peer endpoint route %s: %v", log.RedactIP(prefix.Addr()), err)
 			}
 			delete(r.protectedEndpoints, prefix)
 		}
 
 		if err := wantLUID.AddRoute(prefix, wantNextHop, 1); err != nil {
 			if !errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS) {
-				log.Error(tag, "Failed to add peer endpoint route %v: %v", prefix.Addr(), err)
+				log.Error(tag, "Failed to add peer endpoint route %s: %v", log.RedactIP(prefix.Addr()), err)
 				continue
 			}
 			// The same route is already there, likely left by a session that
 			// did not clean up. Track it so it is removed with the tunnel.
-			log.Debug(tag, "Peer endpoint route %v already present, tracking it", prefix.Addr())
+			log.Debug(tag, "Peer endpoint route %s already present, tracking it", log.RedactIP(prefix.Addr()))
 		} else {
-			log.Debug(tag, "Added protecting route for peer endpoint %v", prefix.Addr())
+			log.Debug(tag, "Added protecting route for peer endpoint %s", log.RedactIP(prefix.Addr()))
 		}
 		r.protectedEndpoints[prefix] = protectedEndpointRoute{luid: wantLUID, nextHop: wantNextHop}
 	}
@@ -611,7 +619,7 @@ func (r *windowsRouter) syncEndpointRoutes(endpoints, tunnelAddrs []netip.Prefix
 			continue
 		}
 		if err := pe.luid.DeleteRoute(prefix, pe.nextHop); err != nil {
-			log.Debug(tag, "Failed to remove stale peer endpoint route %v: %v", prefix.Addr(), err)
+			log.Debug(tag, "Failed to remove stale peer endpoint route %s: %v", log.RedactIP(prefix.Addr()), err)
 		}
 		delete(r.protectedEndpoints, prefix)
 	}

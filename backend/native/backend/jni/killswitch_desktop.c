@@ -10,6 +10,7 @@ extern int setKillSwitchAllowedNetworks(struct go_string cidrs_csv);
 extern int getKillSwitchAllowedNetworksEnabled(void);
 extern int hasLeftoverKillSwitch(void);
 extern int releaseKillSwitch(int across_reboot);
+extern int setKillSwitchAcrossReboot(int enabled);
 extern int setInstanceName(char* name);
 extern int purgeKillSwitch(void);
 extern int clearTunnelNetworkState(void);
@@ -72,6 +73,15 @@ Java_com_wgtunnel_backend_system_DesktopFirewallNative_release(
     (void)env;
     (void)clazz;
     return (jint)releaseKillSwitch((int)across_reboot);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_wgtunnel_backend_system_DesktopFirewallNative_setAcrossReboot(
+        JNIEnv *env, jclass clazz, jint enabled)
+{
+    (void)env;
+    (void)clazz;
+    return (jint)setKillSwitchAcrossReboot((int)enabled);
 }
 
 JNIEXPORT jint JNICALL

@@ -43,6 +43,8 @@ actual class PowerManager actual constructor(applicationProvider: ApplicationPro
 
     actual fun isDeviceAwake(): Boolean = !isAsleep()
 
+    actual fun isInteractive(): Boolean = isTelevision || powerManager.isInteractive
+
     actual val powerState: Flow<PowerState> = callbackFlow {
         var awake = isDeviceAwake()
         var wakeCount = 0L
