@@ -48,3 +48,26 @@ func TestValidateUpstreamResolver(t *testing.T) {
 		t.Error("upstreamResolver accepted for plain transport")
 	}
 }
+
+func TestValidateDDR(t *testing.T) {
+	cfg := TunnelDNSConfig{
+		FakeDNS:          "198.18.0.2",
+		DefaultTransport: "ddr",
+		Upstream:         []string{"10.0.0.1:53", "[fd00::1]:53"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+
+	host := cfg
+	host.Upstream = []string{"dns.example.com:53"}
+	if host.Validate() == nil {
+		t.Error("hostname resolver accepted for ddr")
+	}
+
+	empty := cfg
+	empty.Upstream = nil
+	if empty.Validate() == nil {
+		t.Error("ddr accepted without resolvers")
+	}
+}

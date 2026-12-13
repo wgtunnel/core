@@ -58,7 +58,7 @@ func (c *TunnelDNSConfig) Validate() error {
 	}
 
 	switch c.DefaultTransport {
-	case "doh", "dot", "plain", "local":
+	case "doh", "dot", "plain", "ddr", "local":
 	case "":
 		return fmt.Errorf("dns config: defaultTransport is required")
 	default:
@@ -75,6 +75,19 @@ func (c *TunnelDNSConfig) Validate() error {
 
 	case "plain":
 		return requireUpstream(c.Upstream)
+
+	case "ddr":
+		// Upstream holds the plain resolvers that are asked for their
+		// designated encrypted resolver.
+		if err := requireUpstream(c.Upstream); err != nil {
+			return err
+		}
+		for i, u := range c.Upstream {
+			if _, err := ParseResolverAddr(u); err != nil {
+				return fmt.Errorf("dns config: upstream[%d]: %w", i, err)
+			}
+		}
+		return nil
 
 	case "dot":
 		if strings.TrimSpace(c.ServerName) == "" {

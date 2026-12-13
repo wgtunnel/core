@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/wgtunnel/backend/dns/transport"
+	"github.com/wgtunnel/backend/dns/transport/ddr"
 	"github.com/wgtunnel/backend/dns/transport/doh"
 	"github.com/wgtunnel/backend/dns/transport/dot"
 	"github.com/wgtunnel/backend/dns/transport/plain"
@@ -16,8 +17,8 @@ import (
 // Setup builds the hijack DNS engine.
 // local may be nil unless cfg needs local (defaultTransport=="local" or LocalSuffixes).
 // dial, when set, is used for doh/dot/plain upstreams (lockdown/proxy netstack).
-// resolverDial is dial for lookups to cfg.UpstreamResolver, which the caller
-// keeps out of the hijack.
+// resolverDial is dial for the backend's own plain lookups (cfg.UpstreamResolver,
+// ddr resolvers), which the caller keeps out of the hijack.
 // pathMTU sizes FakeDNS plain EDNS0; 0 uses plain.DefaultEDNSSize.
 func Setup(cfg *dns.TunnelDNSConfig, local transport.Transport, dial, resolverDial DialContextFunc, pathMTU int) (*dns.Engine, error) {
 	if cfg == nil {
@@ -58,6 +59,8 @@ func Setup(cfg *dns.TunnelDNSConfig, local transport.Transport, dial, resolverDi
 		t.UDPSize = plain.EDNSSizeForMTU(pathMTU)
 		t.DialContext = dial
 		eng.RegisterTransport("plain", t)
+	case "ddr":
+		eng.RegisterTransport("ddr", ddrTransport(cfg, dial, resolverDial, pathMTU))
 	case "local":
 		// only "local"
 	}
@@ -122,4 +125,28 @@ func upstreamDialer(cfg *dns.TunnelDNSConfig, dial, resolverDial DialContextFunc
 	resolver.DialContext = resolverDial
 	log.Debug("DnsSetup", "upstream hostnames resolved via %d plain server(s)", len(servers))
 	return resolve.NewDialer(resolver, resolve.DialFunc(dial), true).DialContext, nil
+}
+
+// ddrTransport asks the plain resolvers in cfg.Upstream for their designated
+// encrypted resolver. Plain queries go over resolverDial, encrypted over dial.
+func ddrTransport(cfg *dns.TunnelDNSConfig, dial, resolverDial DialContextFunc, pathMTU int) *ddr.Transport {
+	newPlain := func(servers []string) *plain.Transport {
+		t := plain.New(servers, "udp")
+		t.UDPSize = plain.EDNSSizeForMTU(pathMTU)
+		t.DialContext = resolverDial
+		return t
+	}
+	var (
+		all       []string
+		resolvers []ddr.Resolver
+	)
+	for _, u := range cfg.Upstream {
+		ap, err := dns.ParseResolverAddr(u)
+		if err != nil {
+			continue // Validate already rejected these
+		}
+		all = append(all, ap.String())
+		resolvers = append(resolvers, ddr.Resolver{Addr: ap.Addr(), Plain: newPlain([]string{ap.String()})})
+	}
+	return ddr.New(resolvers, newPlain(all), ddr.DialFunc(dial))
 }

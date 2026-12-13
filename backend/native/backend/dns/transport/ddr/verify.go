@@ -1,0 +1,43 @@
+package ddr
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+)
+
+// tlsConfig checks the server the way RFC 9462 asks. Verified discovery
+// needs a trusted chain and a certificate that names the plain resolver's IP
+// address, which proves the resolver that pointed here is the one in control
+// of it. A designation that qualifies as opportunistic is accepted without
+// that, as it is the same private address plain DNS would have gone to.
+func tlsConfig(d Designation, roots *x509.CertPool) *tls.Config {
+	return &tls.Config{
+		ServerName: d.Target,
+		MinVersion: tls.VersionTLS12,
+		// Verification is done below, the default one checks the name only.
+		InsecureSkipVerify: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			err := verifyResolverCert(cs.PeerCertificates, d, roots)
+			if err == nil || d.Opportunistic() {
+				return nil
+			}
+			return fmt.Errorf("ddr: %s: %w", d, err)
+		},
+	}
+}
+
+func verifyResolverCert(certs []*x509.Certificate, d Designation, roots *x509.CertPool) error {
+	if len(certs) == 0 {
+		return errors.New("no certificate")
+	}
+	inter := x509.NewCertPool()
+	for _, c := range certs[1:] {
+		inter.AddCert(c)
+	}
+	if _, err := certs[0].Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter}); err != nil {
+		return err
+	}
+	return certs[0].VerifyHostname(d.Resolver.String())
+}

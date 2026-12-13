@@ -1,0 +1,311 @@
+package ddr
+
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+// fakePlain answers from a function and counts queries.
+type fakePlain struct {
+	mu      sync.Mutex
+	answer  func(q *dns.Msg) (*dns.Msg, error)
+	queries int
+}
+
+func (f *fakePlain) Exchange(_ context.Context, q *dns.Msg) (*dns.Msg, error) {
+	f.mu.Lock()
+	f.queries++
+	answer := f.answer
+	f.mu.Unlock()
+	return answer(q)
+}
+
+func (f *fakePlain) Close() error { return nil }
+
+func (f *fakePlain) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.queries
+}
+
+func svcb(t *testing.T, rr string) dns.RR {
+	t.Helper()
+	r, err := dns.NewRR(rr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func reply(q *dns.Msg, rrs ...dns.RR) *dns.Msg {
+	m := new(dns.Msg)
+	m.SetReply(q)
+	m.Answer = rrs
+	return m
+}
+
+// designating returns a plain resolver that designates the given records and
+// answers everything else with marker 192.0.2.53.
+func designating(t *testing.T, records ...string) *fakePlain {
+	t.Helper()
+	var rrs []dns.RR
+	for _, r := range records {
+		rrs = append(rrs, svcb(t, r))
+	}
+	return &fakePlain{answer: func(q *dns.Msg) (*dns.Msg, error) {
+		if q.Question[0].Qtype == dns.TypeSVCB {
+			return reply(q, rrs...), nil
+		}
+		if q.Question[0].Qtype != dns.TypeA {
+			return reply(q), nil
+		}
+		return reply(q, svcb(t, q.Question[0].Name+" 60 IN A 192.0.2.53")), nil
+	}}
+}
+
+// dohServer is a DoH server on 127.0.0.1 whose certificate names 127.0.0.1
+// and example.com. Answers carry marker 192.0.2.99.
+func dohServer(t *testing.T) (*httptest.Server, netip.AddrPort, *atomic.Int32) {
+	t.Helper()
+	var hits atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		q := new(dns.Msg)
+		if r.URL.Path != "/dns-query" || q.Unpack(body) != nil {
+			http.Error(w, "bad", http.StatusBadRequest)
+			return
+		}
+		hits.Add(1)
+		a, _ := dns.NewRR(q.Question[0].Name + " 60 IN A 192.0.2.99")
+		out, _ := reply(q, a).Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(out)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv, netip.MustParseAddrPort(srv.Listener.Addr().String()), &hits
+}
+
+func roots(srv *httptest.Server) *x509.CertPool {
+	p := x509.NewCertPool()
+	p.AddCert(srv.Certificate())
+	return p
+}
+
+func ask(t *testing.T, tr *Transport) string {
+	t.Helper()
+	q := new(dns.Msg)
+	q.SetQuestion("host.example.", dns.TypeA)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := tr.Exchange(ctx, q)
+	if err != nil {
+		t.Fatalf("exchange: %v", err)
+	}
+	return resp.Answer[0].(*dns.A).A.String()
+}
+
+const (
+	viaDoH   = "192.0.2.99"
+	viaPlain = "192.0.2.53"
+)
+
+func newTransport(resolver string, plain *fakePlain, pool *x509.CertPool) *Transport {
+	tr := New([]Resolver{{Addr: netip.MustParseAddr(resolver), Plain: plain}}, plain, nil)
+	tr.RootCAs = pool
+	return tr
+}
+
+func TestDiscoverParsesRecords(t *testing.T) {
+	plain := designating(t,
+		`_dns.resolver.arpa. 60 IN SVCB 1 dns.example. alpn=doq ipv4hint=10.0.0.1`,
+		`_dns.resolver.arpa. 300 IN SVCB 3 dns.example. alpn=dot port=8853 ipv6hint=fd00::1`,
+		`_dns.resolver.arpa. 120 IN SVCB 2 dns.example. alpn=h3,h2 ipv4hint=10.0.0.1,10.0.0.2 dohpath=/q{?dns}`,
+		`_dns.resolver.arpa. 60 IN SVCB 4 dns.example. alpn=h2 ipv4hint=10.0.0.1`,
+		`_dns.resolver.arpa. 60 IN SVCB 0 alias.example.`,
+	)
+	got, ttl, err := discover(context.Background(), plain, netip.MustParseAddr("10.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"doh dns.example at 10.0.0.1:443",
+		"doh dns.example at 10.0.0.2:443",
+		"dot dns.example at [fd00::1]:8853",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i].String() != want[i] {
+			t.Errorf("designation %d = %s, want %s", i, got[i], want[i])
+		}
+	}
+	if got[0].Path != "/q" {
+		t.Errorf("doh path = %q, want /q", got[0].Path)
+	}
+	if ttl != 60*time.Second {
+		t.Errorf("ttl = %s, want the lowest record ttl", ttl)
+	}
+	if !got[0].Opportunistic() || got[1].Opportunistic() {
+		t.Error("only the designation on the private resolver's own address is opportunistic")
+	}
+}
+
+func TestDiscoverLooksUpTargetWithoutHints(t *testing.T) {
+	plain := designating(t, `_dns.resolver.arpa. 60 IN SVCB 1 dns.example. alpn=dot`)
+	got, _, err := discover(context.Background(), plain, netip.MustParseAddr("10.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Addr.String() != viaPlain+":853" {
+		t.Fatalf("got %v, want the looked up address on port 853", got)
+	}
+}
+
+func TestOpportunisticSkipsPublicResolver(t *testing.T) {
+	d := Designation{Addr: netip.MustParseAddrPort("8.8.8.8:443"), Resolver: netip.MustParseAddr("8.8.8.8")}
+	if d.Opportunistic() {
+		t.Error("a public resolver address must be verified")
+	}
+}
+
+func record(addr netip.AddrPort) string {
+	return `_dns.resolver.arpa. 60 IN SVCB 1 example.com. alpn=h2 port=` +
+		strconv.Itoa(int(addr.Port())) + ` ipv4hint=` + addr.Addr().String() + ` dohpath=/dns-query{?dns}`
+}
+
+func TestUnverifiedDesignationIsRefused(t *testing.T) {
+	srv, addr, hits := dohServer(t)
+	// 192.0.2.1 is not private, so only the certificate can vouch for it. It
+	// does not name 192.0.2.1, the designation must be refused.
+	plain := designating(t, record(addr))
+	tr := newTransport("192.0.2.1", plain, roots(srv))
+	defer tr.Close()
+	if got := ask(t, tr); got != viaPlain {
+		t.Fatalf("answer via %s, want plain: certificate does not name the resolver", got)
+	}
+	if hits.Load() != 0 {
+		t.Error("a query reached the unverified designated resolver")
+	}
+}
+
+func TestCertificateNamingResolverIsAccepted(t *testing.T) {
+	srv, addr, _ := dohServer(t)
+	plain := designating(t, record(addr))
+	// The test certificate names 127.0.0.1. Loopback also qualifies as
+	// opportunistic, so check the certificate path on its own too.
+	d := Designation{Proto: protoDoH, Target: "example.com", Addr: addr, Resolver: netip.MustParseAddr("127.0.0.1")}
+	if err := verifyResolverCert([]*x509.Certificate{srv.Certificate()}, d, roots(srv)); err != nil {
+		t.Fatalf("certificate naming the resolver rejected: %v", err)
+	}
+	d.Resolver = netip.MustParseAddr("192.0.2.1")
+	if err := verifyResolverCert([]*x509.Certificate{srv.Certificate()}, d, roots(srv)); err == nil {
+		t.Fatal("certificate accepted for a resolver it does not name")
+	}
+	if err := verifyResolverCert([]*x509.Certificate{srv.Certificate()}, d, x509.NewCertPool()); err == nil {
+		t.Fatal("untrusted certificate accepted")
+	}
+
+	tr := newTransport("127.0.0.1", plain, roots(srv))
+	defer tr.Close()
+	if got := ask(t, tr); got != viaDoH {
+		t.Fatalf("answer via %s, want the designated resolver", got)
+	}
+}
+
+func TestOpportunisticOnSameAddress(t *testing.T) {
+	_, addr, hits := dohServer(t)
+	plain := designating(t, record(addr))
+	// Nothing trusts the certificate, the shared private address is enough.
+	tr := newTransport("127.0.0.1", plain, x509.NewCertPool())
+	defer tr.Close()
+	if got := ask(t, tr); got != viaDoH {
+		t.Fatalf("answer via %s, want the designated resolver", got)
+	}
+	before := plain.count()
+	for range 3 {
+		ask(t, tr)
+	}
+	if plain.count() != before {
+		t.Error("plain resolver queried again while the designation is fresh")
+	}
+	if hits.Load() < 4 {
+		t.Errorf("designated resolver saw %d queries, want every one", hits.Load())
+	}
+}
+
+func TestNoRecordsStaysOnPlain(t *testing.T) {
+	plain := designating(t)
+	tr := newTransport("10.0.0.1", plain, nil)
+	defer tr.Close()
+	if got := ask(t, tr); got != viaPlain {
+		t.Fatalf("answer via %s, want plain", got)
+	}
+}
+
+func TestResolverNotAnsweringStaysOnPlain(t *testing.T) {
+	down := &fakePlain{answer: func(*dns.Msg) (*dns.Msg, error) { return nil, errors.New("timeout") }}
+	fallback := designating(t)
+	tr := New([]Resolver{{Addr: netip.MustParseAddr("10.0.0.1"), Plain: down}}, fallback, nil)
+	defer tr.Close()
+	if got := ask(t, tr); got != viaPlain {
+		t.Fatalf("answer via %s, want plain", got)
+	}
+}
+
+func TestFailingDesignationIsDropped(t *testing.T) {
+	srv, addr, _ := dohServer(t)
+	plain := designating(t, record(addr))
+	tr := newTransport("127.0.0.1", plain, roots(srv))
+	defer tr.Close()
+	if got := ask(t, tr); got != viaDoH {
+		t.Fatalf("answer via %s, want the designated resolver", got)
+	}
+
+	srv.CloseClientConnections()
+	srv.Listener.Close()
+	q := new(dns.Msg)
+	q.SetQuestion("host.example.", dns.TypeA)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		resp, err := tr.Exchange(ctx, q)
+		cancel()
+		if err == nil && resp.Answer[0].(*dns.A).A.String() == viaPlain {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("still on the dead designated resolver")
+}
+
+func TestDialGoesThroughDialFunc(t *testing.T) {
+	_, addr, _ := dohServer(t)
+	plain := designating(t, record(addr))
+	var dialed atomic.Int32
+	tr := newTransport("127.0.0.1", plain, x509.NewCertPool())
+	tr.Dial = func(ctx context.Context, network, a string) (net.Conn, error) {
+		dialed.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, network, a)
+	}
+	defer tr.Close()
+	ask(t, tr)
+	if dialed.Load() == 0 {
+		t.Error("designated resolver not reached through Dial")
+	}
+}

@@ -1,0 +1,308 @@
+// Package ddr upgrades plain DNS to the encrypted resolver the plain one
+// designates, using Discovery of Designated Resolvers (RFC 9462).
+//
+// The plain resolvers are asked for _dns.resolver.arpa SVCB. The first
+// designation that connects and passes the RFC's certificate check carries
+// all queries from then on. With none, queries stay on plain DNS to the same
+// resolvers, which is what they would have used without this transport.
+package ddr
+
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/miekg/dns"
+	"github.com/wgtunnel/backend/dns/transport"
+	"github.com/wgtunnel/backend/dns/transport/doh"
+	"github.com/wgtunnel/backend/dns/transport/dot"
+	"github.com/wgtunnel/backend/log"
+)
+
+const tag = "DDR"
+
+const (
+	// minTTL and maxTTL bound how long a discovery result is kept.
+	minTTL = 1 * time.Minute
+	maxTTL = 1 * time.Hour
+	// noneTTL is how long "no designated resolver" is kept.
+	noneTTL = 5 * time.Minute
+	// retryAfter is used when no plain resolver answered at all.
+	retryAfter = 15 * time.Second
+
+	discoverTimeout = 15 * time.Second
+	queryTimeout    = 3 * time.Second
+	probeTimeout    = 2 * time.Second
+	// maxProbes bounds the designations tried in one discovery.
+	maxProbes = 6
+	// maxFailures is how many queries in a row may fail before the
+	// designation is checked again.
+	maxFailures = 3
+)
+
+// DialFunc matches net.Dialer.DialContext.
+type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+// Resolver is one plain resolver and a transport that queries only it.
+type Resolver struct {
+	Addr  netip.Addr
+	Plain transport.Transport
+}
+
+type Transport struct {
+	// Resolvers are asked for designations, in order.
+	Resolvers []Resolver
+	// Fallback carries queries while there is no designated resolver.
+	Fallback transport.Transport
+	// Dial connects to the designated resolver.
+	Dial DialFunc
+	// RootCAs verifies designated resolvers, nil uses the system roots.
+	RootCAs *x509.CertPool
+
+	mu       sync.Mutex
+	cur      *selection
+	running  chan struct{} // closed when the discovery in flight ends
+	failures int
+	closed   bool
+	cancel   context.CancelFunc
+	now      func() time.Time
+}
+
+// selection is the outcome of one discovery. up is nil for plain DNS.
+type selection struct {
+	d       Designation
+	up      transport.Transport
+	expires time.Time
+}
+
+func New(resolvers []Resolver, fallback transport.Transport, dial DialFunc) *Transport {
+	return &Transport{Resolvers: resolvers, Fallback: fallback, Dial: dial, now: time.Now}
+}
+
+func (t *Transport) Type() string { return "ddr" }
+
+func (t *Transport) Exchange(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
+	sel, err := t.selection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if sel.up == nil {
+		return t.Fallback.Exchange(ctx, msg)
+	}
+	resp, err := sel.up.Exchange(ctx, msg)
+	t.report(sel, err)
+	return resp, err
+}
+
+// selection returns the current upstream. The first caller starts discovery
+// and everyone waits for it, so nothing is sent in plain before the answer is
+// known. Later discoveries run in the background behind the current upstream.
+func (t *Transport) selection(ctx context.Context) (*selection, error) {
+	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return nil, errors.New("ddr: closed")
+	}
+	if t.cur != nil {
+		if !t.now().Before(t.cur.expires) {
+			t.startLocked()
+		}
+		cur := t.cur
+		t.mu.Unlock()
+		return cur, nil
+	}
+	t.startLocked()
+	done := t.running
+	t.mu.Unlock()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return nil, fmt.Errorf("ddr: discovery: %w", ctx.Err())
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cur == nil {
+		return nil, errors.New("ddr: closed")
+	}
+	return t.cur, nil
+}
+
+func (t *Transport) startLocked() {
+	if t.running != nil {
+		return
+	}
+	done := make(chan struct{})
+	t.running = done
+	ctx, cancel := context.WithTimeout(context.Background(), discoverTimeout)
+	t.cancel = cancel
+	prev := t.cur
+	// A designation that has been failing has to prove itself again.
+	trusted := t.failures < maxFailures
+
+	go func() {
+		defer cancel()
+		next := t.discover(ctx, prev, trusted)
+
+		t.mu.Lock()
+		var drop transport.Transport
+		switch {
+		case t.closed:
+			drop = next.up
+		default:
+			if prev != nil && prev.up != next.up {
+				drop = prev.up
+			}
+			t.cur = next
+			t.failures = 0
+		}
+		t.running = nil
+		t.mu.Unlock()
+		close(done)
+		if drop != nil {
+			_ = drop.Close()
+		}
+	}()
+}
+
+// report counts failed queries, enough of them in a row expire the selection.
+func (t *Transport) report(sel *selection, err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cur != sel {
+		return
+	}
+	if err == nil {
+		t.failures = 0
+		return
+	}
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	t.failures++
+	if t.failures >= maxFailures {
+		sel.expires = time.Time{}
+	}
+}
+
+func (t *Transport) discover(ctx context.Context, prev *selection, trustPrev bool) *selection {
+	var (
+		found    []Designation
+		ttl      time.Duration
+		answered bool
+	)
+	for _, r := range t.Resolvers {
+		qctx, cancel := context.WithTimeout(ctx, queryTimeout)
+		ds, recTTL, err := discover(qctx, r.Plain, r.Addr)
+		cancel()
+		if err != nil {
+			log.Debug(tag, "resolver %s: %v", r.Addr, err)
+			continue
+		}
+		answered = true
+		found = append(found, ds...)
+		if recTTL > 0 && (ttl == 0 || recTTL < ttl) {
+			ttl = recTTL
+		}
+	}
+	// Designations on the resolver's own address first: they need nothing
+	// the plain resolver did not already have. Priority order is kept within.
+	sort.SliceStable(found, func(i, j int) bool {
+		return found[i].Opportunistic() && !found[j].Opportunistic()
+	})
+	expires := t.now().Add(min(max(ttl, minTTL), maxTTL))
+
+	if prev != nil && prev.up != nil && trustPrev {
+		for _, d := range found {
+			if d == prev.d {
+				return &selection{d: prev.d, up: prev.up, expires: expires}
+			}
+		}
+	}
+
+	for i, d := range found {
+		if i == maxProbes || ctx.Err() != nil {
+			break
+		}
+		up := t.upstream(d)
+		pctx, cancel := context.WithTimeout(ctx, probeTimeout)
+		err := probe(pctx, up)
+		cancel()
+		if err == nil {
+			mode := "verified"
+			if d.Opportunistic() {
+				mode = "opportunistic"
+			}
+			log.Debug(tag, "using %s (%s), designated by %s", d, mode, d.Resolver)
+			return &selection{d: d, up: up, expires: expires}
+		}
+		log.Debug(tag, "%s not usable: %v", d, err)
+		_ = up.Close()
+	}
+
+	if !answered {
+		log.Debug(tag, "no resolver answered, staying on plain DNS for %s", retryAfter)
+		return &selection{expires: t.now().Add(retryAfter)}
+	}
+	log.Debug(tag, "no usable designated resolver (%d offered), staying on plain DNS", len(found))
+	return &selection{expires: t.now().Add(noneTTL)}
+}
+
+func (t *Transport) upstream(d Designation) transport.Transport {
+	if d.Proto == protoDoT {
+		up := dot.New([]string{d.Addr.String()}, d.Target)
+		up.DialContext = t.dial
+		up.TLSConfig = tlsConfig(d, t.RootCAs)
+		return up
+	}
+	up := doh.New([]string{"https://" + d.Addr.String() + d.Path}, d.Target)
+	up.DialContext = t.dial
+	up.TLSConfig = tlsConfig(d, t.RootCAs)
+	return up
+}
+
+func (t *Transport) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	if t.Dial != nil {
+		return t.Dial(ctx, network, addr)
+	}
+	return (&net.Dialer{}).DialContext(ctx, network, addr)
+}
+
+// probe checks that the designated resolver answers DNS at all.
+func probe(ctx context.Context, up transport.Transport) error {
+	q := new(dns.Msg)
+	q.SetQuestion(queryName, dns.TypeSVCB)
+	_, err := up.Exchange(ctx, q)
+	return err
+}
+
+func (t *Transport) Close() error {
+	t.mu.Lock()
+	t.closed = true
+	cur := t.cur
+	t.cur = nil
+	cancel := t.cancel
+	t.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if cur != nil && cur.up != nil {
+		_ = cur.up.Close()
+	}
+	for _, r := range t.Resolvers {
+		_ = r.Plain.Close()
+	}
+	if t.Fallback != nil {
+		_ = t.Fallback.Close()
+	}
+	return nil
+}
+
+var _ transport.Transport = (*Transport)(nil)

@@ -20,6 +20,8 @@ type Transport struct {
 	ServerName  string   // SNI + Host header
 	Timeout     time.Duration
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	// TLSConfig replaces the default TLS settings when set.
+	TLSConfig *tls.Config
 
 	mu     sync.Mutex
 	client *http.Client
@@ -45,11 +47,15 @@ func (t *Transport) httpClient() *http.Client {
 	}
 	// Custom TLSClientConfig disables Go's automatic HTTP/2. ForceAttemptHTTP2
 	// enables ALPN h2 when the server supports it, fixing servers that are HTTP2 only
+	tlsConfig := &tls.Config{
+		ServerName: t.ServerName,
+		MinVersion: tls.VersionTLS12,
+	}
+	if t.TLSConfig != nil {
+		tlsConfig = t.TLSConfig.Clone()
+	}
 	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			ServerName: t.ServerName,
-			MinVersion: tls.VersionTLS12,
-		},
+		TLSClientConfig:   tlsConfig,
 		ForceAttemptHTTP2: true,
 	}
 	if t.DialContext != nil {

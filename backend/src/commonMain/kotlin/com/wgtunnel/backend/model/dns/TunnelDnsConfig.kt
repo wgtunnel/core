@@ -80,7 +80,9 @@ data class TunnelDnsConfig(
                 isLiteralIp(h)
             }
             "dot",
-            "plain" -> {
+            "plain",
+            // The plain resolvers that are asked for their designated encrypted resolver
+            "ddr" -> {
                 val host = splitHostPort(e)?.first ?: return false
                 isLiteralIp(host)
             }

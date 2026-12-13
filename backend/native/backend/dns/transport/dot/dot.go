@@ -32,6 +32,8 @@ type Transport struct {
 	Dialer      *net.Dialer
 	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
 	RootCAs     *x509.CertPool // nil = system roots
+	// TLSConfig replaces the default TLS settings when set.
+	TLSConfig *tls.Config
 
 	initOnce sync.Once
 	client   *dns.Client
@@ -52,6 +54,17 @@ func New(servers []string, serverName string) *Transport {
 
 func (t *Transport) Type() string { return "dot" }
 
+func (t *Transport) tlsConfig() *tls.Config {
+	if t.TLSConfig != nil {
+		return t.TLSConfig.Clone()
+	}
+	return &tls.Config{
+		ServerName: t.ServerName,
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    t.RootCAs,
+	}
+}
+
 // init lazily builds the fallback dns.Client used only when no DialContext is supplied
 func (t *Transport) init() {
 	t.initOnce.Do(func() {
@@ -60,14 +73,10 @@ func (t *Transport) init() {
 			dialer = &net.Dialer{Timeout: t.Timeout}
 		}
 		t.client = &dns.Client{
-			Net:     "tcp-tls",
-			Dialer:  dialer,
-			Timeout: t.Timeout,
-			TLSConfig: &tls.Config{
-				ServerName: t.ServerName,
-				MinVersion: tls.VersionTLS12,
-				RootCAs:    t.RootCAs,
-			},
+			Net:       "tcp-tls",
+			Dialer:    dialer,
+			Timeout:   t.Timeout,
+			TLSConfig: t.tlsConfig(),
 		}
 	})
 }
@@ -214,11 +223,7 @@ func (t *Transport) dialConn(ctx context.Context, server string) (*dns.Conn, err
 	if err != nil {
 		return nil, err
 	}
-	tlsConn := tls.Client(raw, &tls.Config{
-		ServerName: t.ServerName,
-		MinVersion: tls.VersionTLS12,
-		RootCAs:    t.RootCAs,
-	})
+	tlsConn := tls.Client(raw, t.tlsConfig())
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = raw.Close()
 		return nil, err
