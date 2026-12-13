@@ -54,7 +54,7 @@ func discover(ctx context.Context, plain transport.Transport, resolver netip.Add
 	q := new(dns.Msg)
 	q.SetQuestion(queryName, dns.TypeSVCB)
 	q.RecursionDesired = true
-	resp, err := plain.Exchange(ctx, q)
+	resp, err := exchange(ctx, plain, q)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -218,6 +218,60 @@ func addrsFor(rrs []dns.RR, name string) []netip.Addr {
 	return out
 }
 
+// resendAfter are the delays at which a plain query is sent again while no
+// answer has come. The first query of a tunnel often leaves before the
+// handshake is done and is lost, and plain DNS over UDP has no retransmit
+// of its own short of the whole timeout.
+var resendAfter = []time.Duration{300 * time.Millisecond, 1 * time.Second}
+
+// exchange sends q, again at each resendAfter delay, and returns the first
+// answer.
+func exchange(ctx context.Context, plain transport.Transport, q *dns.Msg) (*dns.Msg, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type result struct {
+		resp *dns.Msg
+		err  error
+	}
+	results := make(chan result, len(resendAfter)+1)
+	send := func() {
+		resp, err := plain.Exchange(ctx, q.Copy())
+		results <- result{resp, err}
+	}
+	go send()
+	pending := 1
+
+	var lastErr error
+	start := time.Now()
+	for i := 0; ; {
+		var resend <-chan time.Time
+		if i < len(resendAfter) {
+			resend = time.After(time.Until(start.Add(resendAfter[i])))
+		}
+		select {
+		case r := <-results:
+			pending--
+			if r.err == nil {
+				return r.resp, nil
+			}
+			lastErr = r.err
+			if pending == 0 && i >= len(resendAfter) {
+				return nil, lastErr
+			}
+		case <-resend:
+			i++
+			pending++
+			go send()
+		case <-ctx.Done():
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			return nil, lastErr
+		}
+	}
+}
+
 // lookup resolves a target that came without address hints.
 func lookup(ctx context.Context, plain transport.Transport, target string) []netip.Addr {
 	var out []netip.Addr
@@ -225,7 +279,7 @@ func lookup(ctx context.Context, plain transport.Transport, target string) []net
 		q := new(dns.Msg)
 		q.SetQuestion(dns.Fqdn(target), qt)
 		q.RecursionDesired = true
-		resp, err := plain.Exchange(ctx, q)
+		resp, err := exchange(ctx, plain, q)
 		if err != nil || resp.Rcode != dns.RcodeSuccess {
 			continue
 		}

@@ -364,7 +364,7 @@ func TestExpectedNameNeverFallsBackToPlain(t *testing.T) {
 	}
 }
 
-func TestDeadResolverDoesNotDelayAWorkingOne(t *testing.T) {
+func TestDeadSecondResolverDoesNotDelay(t *testing.T) {
 	_, addr, _ := dohServer(t)
 	working := designating(t, record(addr))
 	dead := &fakePlain{answer: func(*dns.Msg) (*dns.Msg, error) {
@@ -382,7 +382,52 @@ func TestDeadResolverDoesNotDelayAWorkingOne(t *testing.T) {
 	if got := ask(t, tr); got != viaDoH {
 		t.Fatalf("answer via %s, want the designated resolver", got)
 	}
-	if time.Since(start) > queryTimeout/2 || dead.count() != 0 {
-		t.Errorf("waited on the dead resolver: %s, %d queries", time.Since(start), dead.count())
+	if time.Since(start) > queryTimeout/2 {
+		t.Errorf("waited on the dead resolver: %s", time.Since(start))
+	}
+}
+
+// A lost first query must not cost the whole timeout.
+func TestLostQueryIsResent(t *testing.T) {
+	var sent atomic.Int32
+	lossy := &fakePlain{}
+	answers := designating(t)
+	lossy.answer = func(q *dns.Msg) (*dns.Msg, error) {
+		if sent.Add(1) == 1 {
+			time.Sleep(queryTimeout) // swallowed, like a packet before the handshake
+			return nil, errors.New("timeout")
+		}
+		return answers.answer(q)
+	}
+	start := time.Now()
+	_, _, err := discover(context.Background(), lossy, netip.MustParseAddr("10.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("discovery took %s after a lost query", d)
+	}
+}
+
+func TestSlowFirstResolverDoesNotDelayAnother(t *testing.T) {
+	_, addr, _ := dohServer(t)
+	working := designating(t, record(addr))
+	slow := &fakePlain{answer: func(*dns.Msg) (*dns.Msg, error) {
+		time.Sleep(queryTimeout)
+		return nil, errors.New("timeout")
+	}}
+	tr := New([]Resolver{
+		{Addr: netip.MustParseAddr("10.0.0.2"), Plain: slow},
+		{Addr: netip.MustParseAddr("127.0.0.1"), Plain: working},
+	}, working, nil)
+	tr.RootCAs = x509.NewCertPool()
+	defer tr.Close()
+
+	start := time.Now()
+	if got := ask(t, tr); got != viaDoH {
+		t.Fatalf("answer via %s, want the designated resolver", got)
+	}
+	if d := time.Since(start); d > queryTimeout/2 {
+		t.Errorf("waited %s on the slow resolver", d)
 	}
 }

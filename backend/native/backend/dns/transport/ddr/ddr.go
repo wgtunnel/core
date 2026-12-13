@@ -209,22 +209,36 @@ func (t *Transport) report(sel *selection, err error) {
 	}
 }
 
-// discover goes through the resolvers in order and stops at the first one
-// with a designation that works, so a resolver that is down costs nothing
-// once an earlier one has delivered.
+// discover asks all resolvers at once and goes through their answers as they
+// arrive, stopping at the first designation that works. A resolver that is
+// down or slow then costs nothing once another has delivered.
 func (t *Transport) discover(ctx context.Context, prev *selection, trustPrev bool) *selection {
 	var (
 		offered  int
 		probes   int
 		answered bool
 	)
+	type answer struct {
+		r     Resolver
+		found []Designation
+		ttl   time.Duration
+		err   error
+	}
+	qctx, cancelQueries := context.WithTimeout(ctx, queryTimeout)
+	defer cancelQueries()
+	answers := make(chan answer, len(t.Resolvers))
 	for _, r := range t.Resolvers {
+		go func() {
+			found, ttl, err := discover(qctx, r.Plain, r.Addr)
+			answers <- answer{r, found, ttl, err}
+		}()
+	}
+	for range t.Resolvers {
 		if ctx.Err() != nil {
 			break
 		}
-		qctx, cancel := context.WithTimeout(ctx, queryTimeout)
-		found, ttl, err := discover(qctx, r.Plain, r.Addr)
-		cancel()
+		a := <-answers
+		r, found, ttl, err := a.r, a.found, a.ttl, a.err
 		if err != nil {
 			log.Debug(tag, "resolver %s: %v", r.Addr, err)
 			continue
