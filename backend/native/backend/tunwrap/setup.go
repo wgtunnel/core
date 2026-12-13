@@ -16,8 +16,10 @@ import (
 // Setup builds the hijack DNS engine.
 // local may be nil unless cfg needs local (defaultTransport=="local" or LocalSuffixes).
 // dial, when set, is used for doh/dot/plain upstreams (lockdown/proxy netstack).
+// resolverDial is dial for lookups to cfg.UpstreamResolver, which the caller
+// keeps out of the hijack.
 // pathMTU sizes FakeDNS plain EDNS0; 0 uses plain.DefaultEDNSSize.
-func Setup(cfg *dns.TunnelDNSConfig, local transport.Transport, dial DialContextFunc, pathMTU int) (*dns.Engine, error) {
+func Setup(cfg *dns.TunnelDNSConfig, local transport.Transport, dial, resolverDial DialContextFunc, pathMTU int) (*dns.Engine, error) {
 	if cfg == nil {
 		return nil, nil
 	}
@@ -38,7 +40,7 @@ func Setup(cfg *dns.TunnelDNSConfig, local transport.Transport, dial DialContext
 
 	// Tunnel/encrypted transport tag, may equal "local" for all local mode.
 	tunnelTransport := cfg.DefaultTransport
-	upstreamDial, err := upstreamDialer(cfg, dial, pathMTU)
+	upstreamDial, err := upstreamDialer(cfg, dial, resolverDial, pathMTU)
 	if err != nil {
 		return nil, err
 	}
@@ -101,8 +103,9 @@ func isSplitTunnelMode(cfg *dns.TunnelDNSConfig) bool {
 }
 
 // upstreamDialer returns dial, or when cfg.UpstreamResolver is set, a dialer
-// that resolves upstream hostnames by plain DNS to those servers over dial.
-func upstreamDialer(cfg *dns.TunnelDNSConfig, dial DialContextFunc, pathMTU int) (DialContextFunc, error) {
+// that resolves upstream hostnames by plain DNS to those servers over
+// resolverDial.
+func upstreamDialer(cfg *dns.TunnelDNSConfig, dial, resolverDial DialContextFunc, pathMTU int) (DialContextFunc, error) {
 	if len(cfg.UpstreamResolver) == 0 {
 		return dial, nil
 	}
@@ -116,7 +119,7 @@ func upstreamDialer(cfg *dns.TunnelDNSConfig, dial DialContextFunc, pathMTU int)
 	}
 	resolver := plain.New(servers, "udp")
 	resolver.UDPSize = plain.EDNSSizeForMTU(pathMTU)
-	resolver.DialContext = dial
+	resolver.DialContext = resolverDial
 	log.Debug("DnsSetup", "upstream hostnames resolved via %d plain server(s)", len(servers))
 	return resolve.NewDialer(resolver, resolve.DialFunc(dial), true).DialContext, nil
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/wgtunnel/backend/dns/transport/local"
 	"github.com/wgtunnel/backend/log"
 	tunDns "github.com/wgtunnel/backend/tunwrap/dns"
+	"github.com/wgtunnel/backend/tunwrap/ownflows"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -45,6 +46,7 @@ type WrapperTUN struct {
 	foreignDNSPolicy string
 	suffixes         []string
 	passthroughDNS   map[netip.Addr]struct{}
+	ownFlows         *ownflows.Flows
 
 	dnsSem chan struct{}
 
@@ -64,6 +66,7 @@ func NewWrapperTUN(
 	foreignDnsPolicy string,
 	suffixes []string,
 	passthrough []netip.Addr,
+	ownFlows *ownflows.Flows,
 ) (*WrapperTUN, error) {
 	if dnsEngine == nil {
 		return nil, fmt.Errorf("filtering tun: dns engine is nil")
@@ -94,6 +97,7 @@ func NewWrapperTUN(
 		foreignDNSPolicy: foreignDnsPolicy,
 		suffixes:         sfx,
 		passthroughDNS:   pass,
+		ownFlows:         ownFlows,
 		dnsSem:           make(chan struct{}, maxInFlightDNS),
 		cache:            make(map[string]cacheEntry),
 	}, nil
@@ -171,6 +175,9 @@ func (f *WrapperTUN) handleDNSIfNeeded(packet []byte) bool {
 		if _, ok := f.passthroughDNS[p.DstIP]; ok {
 			return false
 		}
+		if f.ownFlows.Owns(p.Protocol, p.SrcPort, netip.AddrPortFrom(p.DstIP, p.DstPort)) {
+			return false
+		}
 		toFake := isDNSQueryToFake(p, f.fakeDNSv4, f.fakeDNSv6)
 		if !toFake && policy == "allow" {
 			//log.Debug(tag, "dns: allow tcp/53 %s to %s, pass", p.SrcIP, p.DstIP)
@@ -190,6 +197,9 @@ func (f *WrapperTUN) handleDNSIfNeeded(packet []byte) bool {
 	}
 
 	if _, ok := f.passthroughDNS[p.DstIP]; ok {
+		return false
+	}
+	if f.ownFlows.Owns(p.Protocol, p.SrcPort, netip.AddrPortFrom(p.DstIP, p.DstPort)) {
 		return false
 	}
 
