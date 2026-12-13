@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -43,6 +44,29 @@ type Upstream struct {
 	Discovery string `json:"discovery,omitempty"`
 }
 
+// Hint codes: things the user could change for better DNS, reported as is.
+const (
+	// HintExpectedNameAvailable: the encrypted server in use has a valid
+	// certificate for Value, which as the expected server name would verify it.
+	HintExpectedNameAvailable = "expected_name_available"
+	// HintDDRAvailable: the tunnel's DNS servers designate the encrypted
+	// server Value, which is not the one in use.
+	HintDDRAvailable = "ddr_available"
+	// HintResolverUnreachable: the tunnel DNS server Value does not answer.
+	HintResolverUnreachable = "resolver_unreachable"
+)
+
+// Hint is one thing the user could change, see the Hint codes.
+type Hint struct {
+	Code  string `json:"code"`
+	Value string `json:"value,omitempty"`
+}
+
+// HintSource is implemented by transports that have hints of their own.
+type HintSource interface {
+	Hints() []Hint
+}
+
 // Status is Upstream plus how queries through it are doing.
 type Status struct {
 	// Mode is the configured transport, which for ddr differs from Protocol.
@@ -52,6 +76,7 @@ type Status struct {
 	Queries   uint64 `json:"queries"`
 	Failures  uint64 `json:"failures"`
 	LastError string `json:"lastError,omitempty"`
+	Hints     []Hint `json:"hints,omitempty"`
 }
 
 // Describer is implemented by transports that pick their upstream while
@@ -72,6 +97,23 @@ type Tracked struct {
 	lastErr  atomic.Pointer[string]
 	dialed   atomic.Pointer[string]
 	listener atomic.Pointer[func()]
+	hints    atomic.Pointer[[]Hint]
+	answered sync.Once
+	// OnAnswer, when set before use, runs once after the first answer, when
+	// the tunnel is known to carry DNS.
+	OnAnswer func()
+}
+
+// SetHints replaces the hints kept here, next to those of the transport.
+func (t *Tracked) SetHints(h []Hint) {
+	prev := t.hints.Swap(&h)
+	if prev == nil && len(h) == 0 {
+		return
+	}
+	if prev != nil && slices.Equal(*prev, h) {
+		return
+	}
+	t.Changed()
 }
 
 // SetListener sets what Changed calls.
@@ -115,6 +157,9 @@ func (t *Tracked) Exchange(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) 
 	if t.streak.Swap(0) >= unhealthyAfter {
 		t.Changed()
 	}
+	if t.OnAnswer != nil {
+		t.answered.Do(func() { go t.OnAnswer() })
+	}
 	return resp, nil
 }
 
@@ -155,6 +200,12 @@ func (t *Tracked) Status() Status {
 	}
 	if e := t.lastErr.Load(); e != nil && !s.Healthy {
 		s.LastError = *e
+	}
+	if h := t.hints.Load(); h != nil {
+		s.Hints = append(s.Hints, *h...)
+	}
+	if hs, ok := t.Transport.(HintSource); ok {
+		s.Hints = append(s.Hints, hs.Hints()...)
 	}
 	return s
 }

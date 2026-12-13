@@ -161,3 +161,30 @@ func TestRegistry(t *testing.T) {
 		t.Error("status still reported after Unregister")
 	}
 }
+
+func TestHintsAreReportedAndNotified(t *testing.T) {
+	tr := Track("plain", &fake{}, Upstream{})
+	calls := 0
+	tr.SetListener(func() { calls++ })
+	h := []Hint{{Code: HintResolverUnreachable, Value: "10.0.0.9"}}
+	tr.SetHints(h)
+	tr.SetHints(h)
+	tr.SetHints(nil)
+	if calls != 2 {
+		t.Errorf("listener called %d times, want 2 (set, then cleared)", calls)
+	}
+	tr.SetHints(h)
+	if got := tr.Status().Hints; len(got) != 1 || got[0] != h[0] {
+		t.Errorf("hints = %v", got)
+	}
+
+	answered := make(chan struct{})
+	tr.OnAnswer = func() { close(answered) }
+	_, _ = tr.Exchange(context.Background(), new(dns.Msg))
+	_, _ = tr.Exchange(context.Background(), new(dns.Msg))
+	select {
+	case <-answered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnAnswer not run")
+	}
+}

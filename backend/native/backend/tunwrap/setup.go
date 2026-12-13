@@ -1,8 +1,10 @@
 package tunwrap
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/wgtunnel/backend/dns/status"
 	"github.com/wgtunnel/backend/dns/transport"
@@ -57,14 +59,20 @@ func Setup(cfg *dns.TunnelDNSConfig, local transport.Transport, dial, resolverDi
 	switch cfg.DefaultTransport {
 	case "doh":
 		t := doh.New(cfg.Upstream, cfg.ServerName)
-		t.DialContext = track(t, status.Upstream{Protocol: "doh", Server: cfg.ServerName, Security: status.Authenticated}).RecordDial(upstreamDial)
+		tracked := track(t, status.Upstream{Protocol: "doh", Server: cfg.ServerName, Security: status.Authenticated})
+		t.DialContext = tracked.RecordDial(upstreamDial)
+		surveyOnAnswer(tracked, cfg.UpstreamResolver, cfg.ServerName, resolverDial, pathMTU)
 	case "dot":
 		t := dot.New(cfg.Upstream, cfg.ServerName)
-		t.DialContext = track(t, status.Upstream{Protocol: "dot", Server: cfg.ServerName, Security: status.Authenticated}).RecordDial(upstreamDial)
+		tracked := track(t, status.Upstream{Protocol: "dot", Server: cfg.ServerName, Security: status.Authenticated})
+		t.DialContext = tracked.RecordDial(upstreamDial)
+		surveyOnAnswer(tracked, cfg.UpstreamResolver, cfg.ServerName, resolverDial, pathMTU)
 	case "plain":
 		t := plain.New(cfg.Upstream, "udp")
 		t.UDPSize = plain.EDNSSizeForMTU(pathMTU)
-		t.DialContext = track(t, status.Upstream{Protocol: "plain", Security: status.Unencrypted}).RecordDial(dial)
+		tracked := track(t, status.Upstream{Protocol: "plain", Security: status.Unencrypted})
+		t.DialContext = tracked.RecordDial(dial)
+		surveyOnAnswer(tracked, cfg.Upstream, "", resolverDial, pathMTU)
 	case "ddr":
 		t := ddrTransport(cfg, dial, resolverDial, pathMTU)
 		t.OnChange = track(t, status.Upstream{}).Changed
@@ -166,4 +174,41 @@ func ddrTransport(cfg *dns.TunnelDNSConfig, dial, resolverDial DialContextFunc, 
 	// Optional for ddr: the one designated resolver the user accepts.
 	t.ServerName = strings.TrimSpace(cfg.ServerName)
 	return t
+}
+
+// surveyTimeout bounds the one-off check behind the hints of non-ddr modes.
+const surveyTimeout = 10 * time.Second
+
+// surveyOnAnswer checks the tunnel's plain DNS servers once DNS works: which
+// of them do not answer, and whether they designate an encrypted server
+// other than inUse. The result is reported as hints only, nothing changes.
+func surveyOnAnswer(tracked *status.Tracked, servers []string, inUse string, resolverDial DialContextFunc, pathMTU int) {
+	var resolvers []ddr.Resolver
+	for _, s := range servers {
+		ap, err := dns.ParseResolverAddr(s)
+		if err != nil {
+			continue
+		}
+		p := plain.New([]string{ap.String()}, "udp")
+		p.UDPSize = plain.EDNSSizeForMTU(pathMTU)
+		p.DialContext = resolverDial
+		resolvers = append(resolvers, ddr.Resolver{Addr: ap.Addr(), Plain: p})
+	}
+	if len(resolvers) == 0 {
+		return
+	}
+	tracked.OnAnswer = func() {
+		ctx, cancel := context.WithTimeout(context.Background(), surveyTimeout)
+		defer cancel()
+		designated, unreachable := ddr.Survey(ctx, resolvers)
+		var hints []status.Hint
+		if designated != "" && !strings.EqualFold(designated, strings.TrimSuffix(inUse, ".")) {
+			hints = append(hints, status.Hint{Code: status.HintDDRAvailable, Value: designated})
+		}
+		for _, a := range unreachable {
+			hints = append(hints, status.Hint{Code: status.HintResolverUnreachable, Value: a.String()})
+		}
+		log.Debug("DnsSetup", "survey: designated=%q unreachable=%v", designated, unreachable)
+		tracked.SetHints(hints)
+	}
 }

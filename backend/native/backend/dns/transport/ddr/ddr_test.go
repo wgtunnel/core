@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/wgtunnel/backend/dns/status"
 )
 
 // fakePlain answers from a function and counts queries.
@@ -618,5 +620,74 @@ func TestExpectedNameUnavailableStatus(t *testing.T) {
 	up := tr.Upstream()
 	if up.Discovery != "expected_name_unavailable" || up.Server != "dns.example.com" || up.Protocol != "" {
 		t.Errorf("status = %+v", up)
+	}
+}
+
+func hasHint(hints []status.Hint, code, value string) bool {
+	return slices.Contains(hints, status.Hint{Code: code, Value: value})
+}
+
+// A server used without an expected name, whose certificate is valid for its
+// designated name, is reported as one that could be verified.
+func TestExpectedNameAvailableHint(t *testing.T) {
+	srv, addr, _ := dohServer(t)
+	tr := newTransport("127.0.0.1", designating(t, record(addr)), roots(srv))
+	defer tr.Close()
+	waitFor(t, tr, viaDoH)
+	settled(t, tr)
+	if h := tr.Hints(); !hasHint(h, status.HintExpectedNameAvailable, "example.com") {
+		t.Errorf("hints = %v", h)
+	}
+
+	// Not when the certificate is not trusted.
+	untrusted := newTransport("127.0.0.1", designating(t, record(addr)), x509.NewCertPool())
+	defer untrusted.Close()
+	waitFor(t, untrusted, viaDoH)
+	settled(t, untrusted)
+	if h := untrusted.Hints(); len(h) != 0 {
+		t.Errorf("hints for an untrusted certificate: %v", h)
+	}
+
+	// Not when the name is already expected.
+	pinned := newTransport("127.0.0.1", designating(t, record(addr)), roots(srv))
+	pinned.ServerName = "example.com"
+	defer pinned.Close()
+	waitFor(t, pinned, viaDoH)
+	settled(t, pinned)
+	if h := pinned.Hints(); len(h) != 0 {
+		t.Errorf("hints with the name already expected: %v", h)
+	}
+}
+
+func TestUnreachableResolverHint(t *testing.T) {
+	_, addr, _ := dohServer(t)
+	working := designating(t, record(addr))
+	dead := &fakePlain{answer: func(*dns.Msg) (*dns.Msg, error) { return nil, errors.New("timeout") }}
+	tr := New([]Resolver{
+		{Addr: netip.MustParseAddr("127.0.0.1"), Plain: working},
+		{Addr: netip.MustParseAddr("10.0.0.9"), Plain: dead},
+	}, working, nil)
+	tr.RootCAs = x509.NewCertPool()
+	defer tr.Close()
+	waitFor(t, tr, viaDoH)
+	settled(t, tr)
+	if h := tr.Hints(); !hasHint(h, status.HintResolverUnreachable, "10.0.0.9") {
+		t.Errorf("hints = %v", h)
+	}
+}
+
+func TestSurvey(t *testing.T) {
+	_, addr, _ := dohServer(t)
+	dead := &fakePlain{answer: func(*dns.Msg) (*dns.Msg, error) { return nil, errors.New("timeout") }}
+	got, unreachable := Survey(context.Background(), []Resolver{
+		{Addr: netip.MustParseAddr("10.0.0.9"), Plain: dead},
+		{Addr: netip.MustParseAddr("127.0.0.1"), Plain: designating(t)},
+		{Addr: netip.MustParseAddr("127.0.0.2"), Plain: designating(t, record(addr))},
+	})
+	if got != "example.com" {
+		t.Errorf("designated = %q", got)
+	}
+	if len(unreachable) != 1 || unreachable[0].String() != "10.0.0.9" {
+		t.Errorf("unreachable = %v", unreachable)
 	}
 }

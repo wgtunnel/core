@@ -15,7 +15,10 @@ import (
 //
 // With pinned set the user named the server they expect, so the name is the
 // trust anchor: the usual check of the chain and that name, nothing less.
-func tlsConfig(d Designation, roots *x509.CertPool, pinned bool) *tls.Config {
+//
+// nameValid, when set, is called when the certificate is also valid for the
+// designated name, which an expected server name could then rely on.
+func tlsConfig(d Designation, roots *x509.CertPool, pinned bool, nameValid func()) *tls.Config {
 	if pinned {
 		return &tls.Config{ServerName: d.Target, MinVersion: tls.VersionTLS12, RootCAs: roots}
 	}
@@ -25,6 +28,9 @@ func tlsConfig(d Designation, roots *x509.CertPool, pinned bool) *tls.Config {
 		// Verification is done below, the default one checks the name only.
 		InsecureSkipVerify: true,
 		VerifyConnection: func(cs tls.ConnectionState) error {
+			if nameValid != nil && verifyNameCert(cs.PeerCertificates, d.Target, roots) == nil {
+				nameValid()
+			}
 			err := verifyResolverCert(cs.PeerCertificates, d, roots)
 			if err == nil || d.Opportunistic() {
 				return nil
@@ -32,6 +38,18 @@ func tlsConfig(d Designation, roots *x509.CertPool, pinned bool) *tls.Config {
 			return fmt.Errorf("ddr: %s: %w", d, err)
 		},
 	}
+}
+
+func verifyNameCert(certs []*x509.Certificate, name string, roots *x509.CertPool) error {
+	if len(certs) == 0 {
+		return errors.New("no certificate")
+	}
+	inter := x509.NewCertPool()
+	for _, c := range certs[1:] {
+		inter.AddCert(c)
+	}
+	_, err := certs[0].Verify(x509.VerifyOptions{DNSName: name, Roots: roots, Intermediates: inter})
+	return err
 }
 
 func verifyResolverCert(certs []*x509.Certificate, d Designation, roots *x509.CertPool) error {

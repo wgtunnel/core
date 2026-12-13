@@ -20,7 +20,21 @@ data class TunnelDnsStatus(
     val queries: Long = 0,
     val failures: Long = 0,
     val lastError: String? = null,
+    // Things the user could change for better DNS. Reported only, nothing is changed
+    val hints: List<Hint> = emptyList(),
 ) {
+    @Serializable
+    data class Hint(val code: String, val value: String? = null) {
+        companion object {
+            // The server in use has a certificate valid for value, set it as the expected name
+            const val EXPECTED_NAME_AVAILABLE = "expected_name_available"
+            // The tunnel's DNS servers designate value, an encrypted server not in use
+            const val DDR_AVAILABLE = "ddr_available"
+            // The tunnel DNS server value does not answer
+            const val RESOLVER_UNREACHABLE = "resolver_unreachable"
+        }
+    }
+
     @Serializable
     enum class Security {
         // Encrypted, and the server proved who it is

@@ -87,6 +87,9 @@ type Transport struct {
 	// OnChange, when set, is called after the server in use changes.
 	OnChange func()
 
+	// validNames are designated names seen with a certificate valid for them.
+	validNames sync.Map
+
 	mu       sync.Mutex
 	cur      *selection
 	ready    chan struct{} // closed once a first selection exists
@@ -115,6 +118,8 @@ type selection struct {
 	offered []Designation
 	// answered is false when no plain resolver could be asked.
 	answered bool
+	// unreachable are the resolvers that did not answer the discovery.
+	unreachable []netip.Addr
 	// onMove is called after a failover moved cur.
 	onMove func()
 }
@@ -360,6 +365,7 @@ func (t *Transport) discover(ctx context.Context, prev *selection, recheck bool)
 		answered   bool
 		fast       = prev == nil
 		fastUp     transport.Transport
+		answeredBy = make([]bool, len(t.Resolvers))
 	)
 	for range t.Resolvers {
 		var a answer
@@ -375,6 +381,7 @@ func (t *Transport) discover(ctx context.Context, prev *selection, recheck bool)
 			continue
 		}
 		answered = true
+		answeredBy[a.idx] = true
 		byResolver[a.idx] = t.accepted(a.found)
 		if a.ttl > 0 && (ttl == 0 || a.ttl < ttl) {
 			ttl = a.ttl
@@ -412,9 +419,18 @@ func (t *Transport) discover(ctx context.Context, prev *selection, recheck bool)
 	}
 	expires := t.now().Add(min(max(ttl, minTTL), maxTTL))
 
+	var unreachable []netip.Addr
+	if answered {
+		for i, ok := range answeredBy {
+			if !ok {
+				unreachable = append(unreachable, t.Resolvers[i].Addr)
+			}
+		}
+	}
+
 	// The same offer, still on its preferred server: nothing to re-check.
 	if prev != nil && !recheck && len(prev.ups) > 0 && prev.cur.Load() == 0 && slices.Equal(prev.offered, offered) {
-		next := &selection{ups: prev.ups, expires: expires, offered: offered, answered: true}
+		next := &selection{ups: prev.ups, expires: expires, offered: offered, answered: true, unreachable: unreachable}
 		t.publish(next)
 		return
 	}
@@ -436,7 +452,7 @@ func (t *Transport) discover(ctx context.Context, prev *selection, recheck bool)
 
 	if len(ups) > 0 {
 		log.Debug(tag, "using %s (%s), designated by %s, %d more in reserve", ups[0].d, t.mode(ups[0].d), ups[0].d.Resolver, len(ups)-1)
-		t.publish(&selection{ups: ups, expires: expires, offered: offered, answered: true})
+		t.publish(&selection{ups: ups, expires: expires, offered: offered, answered: true, unreachable: unreachable})
 		return
 	}
 
@@ -450,10 +466,10 @@ func (t *Transport) discover(ctx context.Context, prev *selection, recheck bool)
 		t.publish(&selection{expires: t.now().Add(unreachableRetry)})
 	case t.pinned():
 		log.Debug(tag, "no usable designated resolver (%d offered), %s, retry in %s", len(offered), outcome, retryAfter)
-		t.publish(&selection{expires: t.now().Add(retryAfter), offered: offered, answered: true})
+		t.publish(&selection{expires: t.now().Add(retryAfter), offered: offered, answered: true, unreachable: unreachable})
 	default:
 		log.Debug(tag, "no usable designated resolver (%d offered), %s", len(offered), outcome)
-		t.publish(&selection{expires: t.now().Add(noneTTL), offered: offered, answered: true})
+		t.publish(&selection{expires: t.now().Add(noneTTL), offered: offered, answered: true, unreachable: unreachable})
 	}
 }
 
@@ -561,13 +577,43 @@ func (t *Transport) upstream(d Designation) transport.Transport {
 	if d.Proto == protoDoT {
 		up := dot.New([]string{d.Addr.String()}, d.Target)
 		up.DialContext = t.dial
-		up.TLSConfig = tlsConfig(d, t.RootCAs, t.pinned())
+		up.TLSConfig = tlsConfig(d, t.RootCAs, t.pinned(), t.nameValid(d.Target))
 		return up
 	}
 	up := doh.New([]string{"https://" + d.Addr.String() + d.Path}, d.Target)
 	up.DialContext = t.dial
-	up.TLSConfig = tlsConfig(d, t.RootCAs, t.pinned())
+	up.TLSConfig = tlsConfig(d, t.RootCAs, t.pinned(), t.nameValid(d.Target))
 	return up
+}
+
+// nameValid records that name was seen with a certificate valid for it.
+func (t *Transport) nameValid(name string) func() {
+	return func() {
+		if _, seen := t.validNames.LoadOrStore(name, true); !seen {
+			t.changed()
+		}
+	}
+}
+
+// Hints reports what the user could change: an expected server name that
+// would verify the server in use, and tunnel DNS servers that do not answer.
+func (t *Transport) Hints() []status.Hint {
+	t.mu.Lock()
+	cur := t.cur
+	t.mu.Unlock()
+	if cur == nil {
+		return nil
+	}
+	var hints []status.Hint
+	if c := cur.current(); c != nil && !t.pinned() {
+		if _, ok := t.validNames.Load(c.d.Target); ok {
+			hints = append(hints, status.Hint{Code: status.HintExpectedNameAvailable, Value: c.d.Target})
+		}
+	}
+	for _, a := range cur.unreachable {
+		hints = append(hints, status.Hint{Code: status.HintResolverUnreachable, Value: a.String()})
+	}
+	return hints
 }
 
 func (t *Transport) dial(ctx context.Context, network, addr string) (net.Conn, error) {
