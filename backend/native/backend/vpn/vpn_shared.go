@@ -16,10 +16,10 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	wireproxyawg "github.com/artem-russkikh/wireproxy-awg"
+	"github.com/wgtunnel/backend/bind"
 	"github.com/wgtunnel/backend/bootstrap/bypass"
 	"github.com/wgtunnel/backend/constants"
 	dnsstatus "github.com/wgtunnel/backend/dns/status"
-	"github.com/wgtunnel/backend/dns/transport"
 	hand "github.com/wgtunnel/backend/handle"
 	"github.com/wgtunnel/backend/hop"
 	"github.com/wgtunnel/backend/ipc"
@@ -59,8 +59,6 @@ func startVpnDevice(
 		return -1
 	}
 
-	log.Debug(tag, "DNS config passed: %s", transport.RedactCredentials(dnsConfigJSON))
-
 	conf, err := wireproxyawg.ParseConfigString(settings)
 	if err != nil {
 		log.Error(tag, "Invalid config file: %v", err)
@@ -87,6 +85,7 @@ func startVpnDevice(
 		}
 	}()
 	hop.AdjustInnerMTU(conf.Device, outer)
+	log.Debug(tag, "mode=vpn %s", util.ConfigSummary(conf, settings, outer != nil))
 
 	// With an entry hop the device also routes the entry's AllowedIPs, see hop.NewSplitTUN.
 	deviceRoutes := routes
@@ -170,7 +169,7 @@ func startVpnDevice(
 	tunnelHandles[tunHandle] = TunnelHandle{device: tunDevice, uapi: uapi}
 	tunnelMu.Unlock()
 	dnsstatus.Register(tunHandle, wrapped)
-	hop.Attach(tunHandle, outer)
+	hop.Attach(tunHandle, outer, tunDevice)
 	outerAttached = true
 	return 0
 }
@@ -254,6 +253,25 @@ func getVpnConfig(handle int32) *C.char {
 	return C.CString(settings)
 }
 
+//export getOuterConfig
+func getOuterConfig(handle int32) *C.char {
+	settings, ok := hop.AttachedConfig(handle)
+	if !ok {
+		return nil
+	}
+	return C.CString(settings)
+}
+
+//export updateOuterPeers
+func updateOuterPeers(handle int32, settings string) int32 {
+	if err := hop.UpdateAttachedPeers(handle, settings); err != nil {
+		log.Error(tag, "entry hop peer update: %v", err)
+		return -1
+	}
+	log.Debug(tag, "Entry hop peers updated for handle %d", handle)
+	return 0
+}
+
 //export version
 func version() *C.char {
 	info, ok := debug.ReadBuildInfo()
@@ -271,4 +289,10 @@ func version() *C.char {
 		}
 	}
 	return C.CString("unknown")
+}
+
+//export setPacketTtl
+func setPacketTtl(ttl int32) {
+	bind.SetPacketTTL(int(ttl))
+	log.Debug(tag, "Packet TTL set to %d", bind.PacketTTL())
 }

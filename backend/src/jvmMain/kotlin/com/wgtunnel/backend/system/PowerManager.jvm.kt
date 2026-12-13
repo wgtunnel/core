@@ -13,6 +13,8 @@ import kotlinx.coroutines.flow.flow
 actual class PowerManager actual constructor(applicationProvider: ApplicationProvider) {
     actual fun isDeviceAwake(): Boolean = true
 
+    actual fun isInteractive(): Boolean = true
+
     actual val powerState: Flow<PowerState> = flow {
         var wakeCount = 0L
         emit(PowerState(awake = true, wakeCount = wakeCount))

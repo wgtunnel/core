@@ -144,8 +144,8 @@ func (r *darwinRouter) Set(c *router.Config) error {
 
 	// Drop the service before routes go, so configd restores the physical default
 	// itself. Also clears keys a crashed run left behind.
-	svc4, svc6 := r.tunnelServiceAddrs(newC)
-	if !svc4.IsValid() && !svc6.IsValid() {
+	svc := r.tunnelService(newC)
+	if svc.IsEmpty() {
 		if err := dns.RemoveTunnelService(); err != nil {
 			log.Error(tag, "remove tunnel service: %v", err)
 		}
@@ -176,8 +176,8 @@ func (r *darwinRouter) Set(c *router.Config) error {
 	if err := r.syncDNS(newC, prevC); err != nil {
 		log.Error(tag, "sync DNS (continuing): %v", err)
 	}
-	if svc4.IsValid() || svc6.IsValid() {
-		if err := dns.SetTunnelService(r.iface, svc4, svc6); err != nil {
+	if !svc.IsEmpty() {
+		if err := dns.SetTunnelService(r.iface, svc); err != nil {
 			log.Error(tag, "publish tunnel service (continuing): %v", err)
 		}
 	}
@@ -582,13 +582,13 @@ func (r *darwinRouter) protectPeerEndpoints(newC *router.Config) error {
 		}
 		if gw != "" {
 			if err := r.addHostRoute(p.Addr(), gw); err != nil {
-				log.Debug(tag, "protect peer %v via %s: %v", p.Addr(), gw, err)
+				log.Debug(tag, "protect peer %s via %s: %v", log.RedactIP(p.Addr()), gw, err)
 			}
 			continue
 		}
 		if r.physicalName != "" {
 			if err := r.route("add", p, r.physicalName, true); err != nil {
-				log.Debug(tag, "protect peer %v ifscope %s: %v", p, r.physicalName, err)
+				log.Debug(tag, "protect peer %s ifscope %s: %v", log.RedactIP(p.Addr()), r.physicalName, err)
 			}
 		}
 	}
@@ -682,10 +682,10 @@ func (r *darwinRouter) reprotectPeerEndpoints() {
 		}
 		_ = r.deleteHostRoute(addr)
 		if err := r.addHostRoute(addr, gw); err != nil {
-			log.Error(tag, "re-protect peer %v via %s: %v", addr, gw, err)
+			log.Error(tag, "re-protect peer %s via %s: %v", log.RedactIP(addr), gw, err)
 			continue
 		}
-		log.Debug(tag, "re-protected peer %v via %s", addr, gw)
+		log.Debug(tag, "re-protected peer %s via %s", log.RedactIP(addr), gw)
 	}
 	r.reconcileRoutes()
 	r.syncScopedDefaults(r.prevConfig)
@@ -834,30 +834,61 @@ func (r *darwinRouter) syncForwarding(c *router.Config) {
 	}
 }
 
-// tunnelServiceAddrs picks the addresses to publish as the primary service. Only a
-// tunnel that owns both families qualifies. OverridePrimary takes over both, so a
-// split tunnel would lose the physical network's other family.
-func (r *darwinRouter) tunnelServiceAddrs(c *router.Config) (v4, v6 netip.Addr) {
-	if !familyIsolated(c, true) || !familyIsolated(c, false) {
-		return
-	}
+// tunnelService picks what to publish to configd. A family the tunnel carries a default
+// route for is primary. Without it macOS has no service for that family and getaddrinfo
+// drops its answers (AAAA on an IPv4-only network). configd couples the families of a
+// service, so a primary IPv6 alone also takes IPv4 off the physical network. The other
+// family goes along as a non-primary entity, which lets configd elect each family on its
+// own. If that family is isolated anyway, or has no tunnel address, it is left out.
+// A split tunnel publishes its addresses as a never-primary service, so the scoped
+// resolver asks for AAAA when the tunnel has an IPv6 address.
+func (r *darwinRouter) tunnelService(c *router.Config) dns.TunnelService {
+	var svc dns.TunnelService
 	for _, a := range c.TunnelAddrs {
 		addr := a.Addr()
 		switch {
-		case addr.Is4() && !v4.IsValid() && familyUsable(c, true):
-			v4 = addr
-		case addr.Is6() && !v6.IsValid() && familyUsable(c, false) && r.v6Available:
-			v6 = addr
+		case addr.Is4() && !svc.V4.IsValid():
+			svc.V4 = addr
+		case addr.Is6() && !svc.V6.IsValid() && r.v6Available:
+			svc.V6 = addr
 		}
 	}
-	return
+	svc.Primary4 = svc.V4.IsValid() && familyUsable(c, true)
+	svc.Primary6 = svc.V6.IsValid() && familyUsable(c, false)
+	switch {
+	case !svc.Primary4 && !svc.Primary6:
+		return svc
+	case !svc.Primary4 && familyIsolated(c, true):
+		svc.V4 = netip.Addr{}
+	case !svc.Primary6 && familyIsolated(c, false):
+		svc.V6 = netip.Addr{}
+	}
+	return svc
 }
 
 func (r *darwinRouter) syncDNS(newC, prevC *router.Config) error {
-	if slices.Equal(newC.DNS, prevC.DNS) && slices.Equal(newC.SearchDomains, prevC.SearchDomains) {
+	scoped := dnsRoutedIntoTunnel(newC)
+	if slices.Equal(newC.DNS, prevC.DNS) &&
+		slices.Equal(newC.SearchDomains, prevC.SearchDomains) &&
+		scoped == dnsRoutedIntoTunnel(prevC) {
 		return nil
 	}
-	return dns.SetDNS(r.ctx, r.iface, newC.DNS, newC.SearchDomains)
+	return dns.SetDNS(r.ctx, r.iface, newC.DNS, newC.SearchDomains, scoped)
+}
+
+// dnsRoutedIntoTunnel reports whether every DNS server is reached through the tunnel, so
+// a resolver scoped to it still reaches them all.
+func dnsRoutedIntoTunnel(c *router.Config) bool {
+	if len(c.DNS) == 0 {
+		return false
+	}
+	for _, ip := range c.DNS {
+		in := func(p netip.Prefix) bool { return p.Contains(ip) }
+		if !slices.ContainsFunc(c.Routes, in) || slices.ContainsFunc(c.Exceptions, in) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *darwinRouter) ifconfig(args ...string) error {

@@ -39,6 +39,10 @@ type Firewall interface {
 	// reboot, enforced before the service starts. Elsewhere the OS drops them on reboot
 	// and an early boot step puts them back.
 	Release(acrossReboot bool) error
+	// SetAcrossReboot sets whether the kill switch's rules are kept through a reboot while it is
+	// on, so a crash or power loss can't drop them either. Only Windows can keep rules through a
+	// reboot. Elsewhere it does nothing, and an early boot step puts the rules back.
+	SetAcrossReboot(enabled bool) error
 
 	// AllowLocalNetworks sets the local network prefixes allowed outside the tunnel. They are kept
 	// as a setting and applied whenever the firewall blocks, for the kill switch or a full tunnel,

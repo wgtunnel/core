@@ -57,6 +57,8 @@ internal object StrictSplitBridge {
         return try {
             val uid = ownerUid(context, network, srcIp, srcPort, dstIp, dstPort)
             if (uid == Process.INVALID_UID || uid == 0) return false
+            // VpnService puts us in the VPN for FakeDNS upstreams, which the policy never lists
+            if (uid == Process.myUid()) return true
             val pkgs = context.packageManager.getPackagesForUid(uid)?.toSet().orEmpty()
             if (pkgs.isEmpty()) return false
             val hit = pkgs.any { it in current.packages }

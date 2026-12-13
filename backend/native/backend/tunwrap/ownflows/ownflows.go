@@ -1,4 +1,4 @@
-// Package ownflows tracks the backend's own DNS connections for the TUN wrapper.
+// Package ownflows tracks the DNS engine's own connections for the TUN wrapper.
 package ownflows
 
 import (
@@ -14,9 +14,10 @@ const (
 	protoUDP = 17
 )
 
-// Flows tracks port 53 connections opened by the backend itself, so the
-// wrapper lets exactly those through. Exempting the server address instead
-// would let any app reach that server past the foreign DNS policy.
+// Flows tracks connections opened by the DNS engine itself, so the wrapper
+// lets exactly those through its port 53 and DoT checks. Exempting the
+// server address instead would let any app reach that server past the
+// foreign DNS policy.
 type Flows struct {
 	mu    sync.Mutex
 	flows map[flowKey]struct{}

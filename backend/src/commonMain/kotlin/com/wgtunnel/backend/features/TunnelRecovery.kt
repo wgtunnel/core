@@ -5,7 +5,6 @@ import com.wgtunnel.backend.Tunnel
 import com.wgtunnel.backend.enums.FamilyOverride
 import com.wgtunnel.backend.enums.Ipv6Support
 import com.wgtunnel.backend.event.TunnelEvent
-import com.wgtunnel.backend.model.BackendMode
 import com.wgtunnel.backend.model.dns.BootstrapResolution
 import com.wgtunnel.backend.model.dns.DnsBootstrapResult
 import com.wgtunnel.backend.state.ActiveTunnel
@@ -17,6 +16,7 @@ import com.wgtunnel.backend.util.hasIpv4Peers
 import com.wgtunnel.backend.util.hasIpv6Peers
 import com.wgtunnel.backend.util.withEndpointsFrom
 import com.wgtunnel.parser.ActiveConfig
+import com.wgtunnel.parser.Config
 import com.wgtunnel.parser.PeerSection
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicReference
@@ -42,14 +42,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+/**
+ * Recovers one WireGuard device's peers. A multihop tunnel runs one for the exit and one for the
+ * entry, [config] being that hop's own config.
+ */
 internal class TunnelRecovery(
     private val tunnelId: Int,
-    private val mode: BackendMode,
+    private val config: Config,
     private val stabilizeWindow: Duration,
     private val host: Host,
+    logTag: String = "TunnelRecovery",
 ) {
 
-    private val log = Logger.withTag("TunnelRecovery")
+    private val log = Logger.withTag(logTag)
 
     @OptIn(ExperimentalAtomicApi::class)
     private var lastIpv4FallbackNetworkKey: AtomicReference<String?> = AtomicReference(null)
@@ -58,7 +63,7 @@ internal class TunnelRecovery(
     private var lastIpv6RecoveryNetworkKey: AtomicReference<String?> = AtomicReference(null)
 
     private val dynamicPeerKeys: Set<PublicKey> =
-        mode.config.peers
+        config.peers
             .filter { !it.isStaticallyConfigured && it.endpoint != null }
             .map { it.publicKey }
             .toSet()
@@ -484,7 +489,7 @@ internal class TunnelRecovery(
             return
         }
 
-        val resolved = mode.config.buildResolvedPeers(mismatches)
+        val resolved = config.buildResolvedPeers(mismatches)
 
         log.i {
             "DDNS Recovery: Found new IPs for peers (family=$familyOverride), " +
@@ -545,7 +550,7 @@ internal class TunnelRecovery(
         // Only pin the network after a real switch so recovery can run
         lastIpv4FallbackNetworkKey.store(snap.activeNetworkKey)
         log.i { "Ipv4 Fallback: performing IPv4 fallback peer update for tunnel $tunnelId" }
-        val resolved = mode.config.buildResolvedPeers(mismatches)
+        val resolved = config.buildResolvedPeers(mismatches)
         host.updatePeers(resolved)
         host.emit(TunnelEvent.FallbackToIpv4(tunnelId))
     }
@@ -602,7 +607,7 @@ internal class TunnelRecovery(
                 "of tunnel $tunnelId"
         }
         // From live endpoints so peers that are not switched keep their current address
-        val live = mode.withEndpointsFrom(activeConfig).config
+        val live = config.withEndpointsFrom(activeConfig)
         host.updatePeers(live.buildResolvedPeers(mismatches))
         return Ipv6FallbackResult.Switched(previousPeers = live.peers)
     }
@@ -850,7 +855,7 @@ internal class TunnelRecovery(
         }
         // If this upgrade is bad, IPv4 fallback must be allowed to run again on this network.
         lastIpv4FallbackNetworkKey.store(null)
-        val resolved = mode.config.buildResolvedPeers(mismatches)
+        val resolved = config.buildResolvedPeers(mismatches)
         host.updatePeers(resolved)
         host.emit(TunnelEvent.RecoveredToIpv6(tunnelId))
         return Ipv6UpgradeResult.Upgraded

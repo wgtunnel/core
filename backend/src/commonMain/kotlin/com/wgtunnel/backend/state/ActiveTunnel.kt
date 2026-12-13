@@ -16,6 +16,8 @@ data class ActiveTunnel(
     val lastHealthChangeMs: Long = 0L,
     val interfaceName: String? = null,
     val activeConfig: ActiveConfig? = null,
+    /** A multihop entry device's live config and stats, polled with [activeConfig]. */
+    val outerActiveConfig: ActiveConfig? = null,
     val uptime: Long? = null,
     val recoveryAttempts: Int = 0,
     val lastRecoveryAttemptMs: Long = 0L,
@@ -25,6 +27,8 @@ data class ActiveTunnel(
     val dnsStatus: TunnelDnsStatus? = null,
     val lastBootstrapResolution: BootstrapResolution? = null,
     val outerConfig: Config? = null,
+    /** A single-hop VPN tunnel without an MTU, whose MTU follows the network's. */
+    val followsNetworkMtu: Boolean = false,
 ) {
     fun getRuntimeTunnelDnsConfig(): TunnelDnsConfig? {
         return lastBootstrapResolution?.resolvedTunnelDnsConfig ?: tunnelDnsConfig

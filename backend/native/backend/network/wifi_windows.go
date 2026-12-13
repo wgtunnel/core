@@ -137,20 +137,20 @@ func wifiInfoForInterface(luid winipcfg.LUID, ifaceGUID windows.GUID, descriptio
 // with no supported admin bypass.
 func connectedSSID(ifaceGUID windows.GUID, wlanHandle uintptr) string {
 	if ssid, err := connectedSSIDWinRT(ifaceGUID); err == nil && ssid != "" {
-		log.Debug(tag, "ssid via WinRT GetConnectedSsid: %s", ssid)
+		log.Debug(tag, "ssid via WinRT GetConnectedSsid")
 		return ssid
 	} else if err != nil {
 		log.Debug(tag, "WinRT GetConnectedSsid: %v", err)
 	}
 	if ssid, err := connectedSSIDNLM(ifaceGUID); err == nil && ssid != "" {
-		log.Debug(tag, "ssid via Network List Manager: %s", ssid)
+		log.Debug(tag, "ssid via Network List Manager")
 		return ssid
 	} else if err != nil {
 		log.Debug(tag, "Network List Manager SSID: %v", err)
 	}
 	ssid, err := queryCurrentConnection(wlanHandle, &ifaceGUID)
 	if err == nil && ssid != "" {
-		log.Debug(tag, "ssid via WlanQueryInterface: %s", ssid)
+		log.Debug(tag, "ssid via WlanQueryInterface")
 		return ssid
 	}
 	if err != nil {

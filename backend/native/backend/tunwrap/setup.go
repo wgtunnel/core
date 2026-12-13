@@ -19,11 +19,11 @@ import (
 
 // Setup builds the hijack DNS engine.
 // local may be nil unless cfg needs local (defaultTransport=="local" or LocalSuffixes).
-// dial, when set, is used for doh/dot/plain upstreams (lockdown/proxy netstack).
-// resolverDial is dial for the backend's own plain lookups (cfg.UpstreamResolver,
-// ddr resolvers), which the caller keeps out of the hijack.
+// dial, when set, is used for doh/dot/plain upstreams (lockdown/proxy netstack)
+// and for the backend's own plain lookups (cfg.UpstreamResolver, ddr
+// resolvers). The caller keeps its connections out of the hijack.
 // pathMTU sizes FakeDNS plain EDNS0; 0 uses plain.DefaultEDNSSize.
-func Setup(cfg *dns.TunnelDNSConfig, local transport.Transport, dial, resolverDial DialContextFunc, pathMTU int) (*dns.Engine, error) {
+func Setup(cfg *dns.TunnelDNSConfig, local transport.Transport, dial DialContextFunc, pathMTU int) (*dns.Engine, error) {
 	if cfg == nil {
 		return nil, nil
 	}
@@ -44,7 +44,7 @@ func Setup(cfg *dns.TunnelDNSConfig, local transport.Transport, dial, resolverDi
 
 	// Tunnel/encrypted transport tag, may equal "local" for all local mode.
 	tunnelTransport := cfg.DefaultTransport
-	upstreamDial, err := upstreamDialer(cfg, dial, resolverDial, pathMTU)
+	upstreamDial, err := upstreamDialer(cfg, dial, pathMTU)
 	if err != nil {
 		return nil, err
 	}
@@ -61,20 +61,20 @@ func Setup(cfg *dns.TunnelDNSConfig, local transport.Transport, dial, resolverDi
 		t := doh.New(cfg.Upstream, cfg.ServerName)
 		tracked := track(t, status.Upstream{Protocol: "doh", Server: cfg.ServerName, Security: status.Authenticated})
 		t.DialContext = tracked.RecordDial(upstreamDial)
-		surveyOnAnswer(tracked, cfg.UpstreamResolver, cfg.ServerName, resolverDial, pathMTU)
+		surveyOnAnswer(tracked, cfg.UpstreamResolver, cfg.ServerName, dial, pathMTU)
 	case "dot":
 		t := dot.New(cfg.Upstream, cfg.ServerName)
 		tracked := track(t, status.Upstream{Protocol: "dot", Server: cfg.ServerName, Security: status.Authenticated})
 		t.DialContext = tracked.RecordDial(upstreamDial)
-		surveyOnAnswer(tracked, cfg.UpstreamResolver, cfg.ServerName, resolverDial, pathMTU)
+		surveyOnAnswer(tracked, cfg.UpstreamResolver, cfg.ServerName, dial, pathMTU)
 	case "plain":
 		t := plain.New(cfg.Upstream, "udp")
 		t.UDPSize = plain.EDNSSizeForMTU(pathMTU)
 		tracked := track(t, status.Upstream{Protocol: "plain", Security: status.Unencrypted})
 		t.DialContext = tracked.RecordDial(dial)
-		surveyOnAnswer(tracked, cfg.Upstream, "", resolverDial, pathMTU)
+		surveyOnAnswer(tracked, cfg.Upstream, "", dial, pathMTU)
 	case "ddr":
-		t := ddrTransport(cfg, dial, resolverDial, pathMTU)
+		t := ddrTransport(cfg, dial, pathMTU)
 		t.OnChange = track(t, status.Upstream{}).Changed
 	case "local":
 		// only "local"
@@ -128,9 +128,8 @@ func isSplitTunnelMode(cfg *dns.TunnelDNSConfig) bool {
 }
 
 // upstreamDialer returns dial, or when cfg.UpstreamResolver is set, a dialer
-// that resolves upstream hostnames by plain DNS to those servers over
-// resolverDial.
-func upstreamDialer(cfg *dns.TunnelDNSConfig, dial, resolverDial DialContextFunc, pathMTU int) (DialContextFunc, error) {
+// that resolves upstream hostnames by plain DNS to those servers over dial.
+func upstreamDialer(cfg *dns.TunnelDNSConfig, dial DialContextFunc, pathMTU int) (DialContextFunc, error) {
 	if len(cfg.UpstreamResolver) == 0 {
 		return dial, nil
 	}
@@ -144,18 +143,18 @@ func upstreamDialer(cfg *dns.TunnelDNSConfig, dial, resolverDial DialContextFunc
 	}
 	resolver := plain.New(servers, "udp")
 	resolver.UDPSize = plain.EDNSSizeForMTU(pathMTU)
-	resolver.DialContext = resolverDial
+	resolver.DialContext = dial
 	log.Debug("DnsSetup", "upstream hostnames resolved via %d plain server(s)", len(servers))
 	return resolve.NewDialer(resolver, resolve.DialFunc(dial), true).DialContext, nil
 }
 
 // ddrTransport asks the plain resolvers in cfg.Upstream for their designated
-// encrypted resolver. Plain queries go over resolverDial, encrypted over dial.
-func ddrTransport(cfg *dns.TunnelDNSConfig, dial, resolverDial DialContextFunc, pathMTU int) *ddr.Transport {
+// encrypted resolver. Plain and encrypted queries both go over dial.
+func ddrTransport(cfg *dns.TunnelDNSConfig, dial DialContextFunc, pathMTU int) *ddr.Transport {
 	newPlain := func(servers []string) *plain.Transport {
 		t := plain.New(servers, "udp")
 		t.UDPSize = plain.EDNSSizeForMTU(pathMTU)
-		t.DialContext = resolverDial
+		t.DialContext = dial
 		return t
 	}
 	var (
@@ -182,7 +181,7 @@ const surveyTimeout = 10 * time.Second
 // surveyOnAnswer checks the tunnel's plain DNS servers once DNS works: which
 // of them do not answer, and whether they designate an encrypted server
 // other than inUse. The result is reported as hints only, nothing changes.
-func surveyOnAnswer(tracked *status.Tracked, servers []string, inUse string, resolverDial DialContextFunc, pathMTU int) {
+func surveyOnAnswer(tracked *status.Tracked, servers []string, inUse string, dial DialContextFunc, pathMTU int) {
 	var resolvers []ddr.Resolver
 	for _, s := range servers {
 		ap, err := dns.ParseResolverAddr(s)
@@ -191,7 +190,7 @@ func surveyOnAnswer(tracked *status.Tracked, servers []string, inUse string, res
 		}
 		p := plain.New([]string{ap.String()}, "udp")
 		p.UDPSize = plain.EDNSSizeForMTU(pathMTU)
-		p.DialContext = resolverDial
+		p.DialContext = dial
 		resolvers = append(resolvers, ddr.Resolver{Addr: ap.Addr(), Plain: p})
 	}
 	if len(resolvers) == 0 {

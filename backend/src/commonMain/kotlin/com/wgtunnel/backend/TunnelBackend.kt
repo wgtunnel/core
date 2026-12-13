@@ -117,6 +117,27 @@ class TunnelBackend(
         BackendRuntime.install(runtimeManager, this, applicationProvider)
         setStatusCallback(this)
         UnderlayNetworkSynchronizer(networkMonitor, scope)
+        scope.launch { underlayLinkMtuUpdates().collect { followNetworkMtu(it) } }
+    }
+
+    // Desktop VPN tunnels without an MTU follow the network's, like the official desktop clients,
+    // changing the interface in place. Proxy mode's netstack can't change MTU while running.
+    private suspend fun followNetworkMtu(linkMtu: Int) = tunnelMutex.withLock {
+        _status.value.activeTunnels.forEach { (id, active) ->
+            if (!active.followsNetworkMtu) return@forEach
+            val mode = active.mode as? BackendMode.Vpn ?: return@forEach
+            val mtu = MultihopMtu.singleHopAutoMtu(mode.config, linkMtu)
+            val current = mode.config.`interface`.mtu
+            if (current == mtu) return@forEach
+            val handle = byTunnelId[id] ?: return@forEach
+            if (!runtimeManager.getOrCreateVpnRuntime().setMtu(handle, mtu)) {
+                log.w { "Tunnel $id: couldn't change MTU $current to $mtu for the network" }
+                return@forEach
+            }
+            log.i { "Tunnel $id: MTU $current changed to $mtu to follow the network" }
+            val config = mode.config.copy(`interface` = mode.config.`interface`.copy(mtu = mtu))
+            updateActiveTunnel(id) { it.copy(mode = mode.withConfig(config)) }
+        }
     }
 
     private val endpointResolver =
@@ -180,11 +201,21 @@ class TunnelBackend(
 
             // AllowedIPs is narrowed by DisallowedIPs here, so the engine, routes and recovery see
             // the ranges that really go through the tunnel.
-            // MTUs are sized here: multihop fits the exit inside the entry, and an IPv6 tunnel is
-            // never run below the 1280 IPv6 needs.
+            // MTUs are sized here: multihop fits the exit inside the entry and, on desktop, the
+            // entry inside the network. A single hop without an MTU gets the platform default,
+            // and an IPv6 tunnel never runs below 1280.
             val (balancedConfig, outerConfig, mtuAdjustments) =
-                MultihopMtu.balance(mode.config.resolved(), outerConfig?.resolved())
+                MultihopMtu.balance(
+                    mode.config.resolved(),
+                    outerConfig?.resolved(),
+                    singleHopDefault = defaultTunnelMtu(),
+                    linkMtu = underlayLinkMtu(),
+                )
             mtuAdjustments.forEach { log.i { "Tunnel ${tunnel.id}: $it" } }
+            val followsNetworkMtu =
+                mode is BackendMode.Vpn &&
+                    outerConfig == null &&
+                    mode.config.`interface`.mtu?.takeIf { it > 0 } == null
             val mode = mode.withConfig(balancedConfig)
 
             addOrReplaceActiveTunnel(
@@ -195,6 +226,7 @@ class TunnelBackend(
                     mode = mode,
                     tunnelDnsConfig = tunnelDnsConfig,
                     outerConfig = outerConfig,
+                    followsNetworkMtu = followsNetworkMtu,
                 ),
             )
             applicationProvider.refreshStatusUi()
@@ -328,14 +360,26 @@ class TunnelBackend(
                 networkIpv6 = peerIpv6,
             )
         val runtimeMode = mode.rebuildModeWithHostMap(hostMap)
-        val runtimeOuter =
-            outerConfig?.withResolvedEndpoints(
+        val runtimeOuter = outerConfig?.let { outer ->
+            val entryFamily = initialBootstrapFamily(tunnel.entryIpStrategy, networkIpv6)
+            val entryHosts =
                 bootstrapResolution.toHostMap(
                     currentEndpoints = emptyMap(),
-                    familyOverride = initialBootstrapFamily(tunnel.ipStrategy, networkIpv6),
+                    familyOverride = entryFamily,
                     networkIpv6 = networkIpv6,
-                ),
-            )
+                )
+            log.i {
+                val families =
+                    outer.peers
+                        .mapNotNull { entryHosts[it.publicKey]?.host }
+                        .map {
+                            if (it.startsWith("[")) "v6" else "v4"
+                        }
+                "Entry endpoint family: strategy=${tunnel.entryIpStrategy::class.simpleName} " +
+                    "networkIpv6=$networkIpv6 → $entryFamily endpoints=$families"
+            }
+            outer.withResolvedEndpoints(entryHosts)
+        }
         mode.config.peers.forEach { peer ->
             val chosen = runtimeMode.config.peers.firstOrNull { it.publicKey == peer.publicKey }
             val resolved = hostMap[peer.publicKey]
@@ -437,6 +481,10 @@ class TunnelBackend(
     private fun activeOuterConfig(tunnelId: Int): Config? =
         _status.value.activeTunnels[tunnelId]?.outerConfig
 
+    private suspend fun liveOuterEndpoints(handle: Int): Map<PublicKey, String?> =
+        engine.getOuterActiveConfig(handle)?.peers?.associate { it.publicKey to it.endpoint }
+            ?: emptyMap()
+
     private fun resolvedOuterConfig(
         tunnelId: Int,
         hostMap: Map<PublicKey, ResolvedHost>?,
@@ -471,8 +519,12 @@ class TunnelBackend(
 
         val runtimeMode = mode.withEndpointsFrom(activeConfig)
         val previous = _status.value.activeTunnels[tunnel.id]?.lastBootstrapResolution
+        // The entry keeps the family its recovery left it on
         val hostMap =
-            previous?.toHostMap(networkIpv6 = networkMonitor.networkState.value.ipv6Support())
+            previous?.toHostMap(
+                currentEndpoints = liveOuterEndpoints(handle),
+                networkIpv6 = networkMonitor.networkState.value.ipv6Support(),
+            )
         restartDevice(
             handle,
             tunnel,
@@ -533,13 +585,14 @@ class TunnelBackend(
             )
         val runtimeMode = mode.rebuildModeWithHostMap(hostMap)
         val outerHostMap = outer?.let {
+            val liveOuter = liveOuterEndpoints(handle)
             mergedResolution.toHostMap(
-                currentEndpoints = it.peers.associate { peer -> peer.publicKey to peer.endpoint },
+                currentEndpoints = liveOuter,
                 familyOverride =
                     freshBounceFamily(
-                        tunnel.ipStrategy,
+                        tunnel.entryIpStrategy,
                         networkIpv6,
-                        it.peers.any { peer -> peer.endpoint?.contains('[') == true },
+                        liveOuter.values.any { endpoint -> endpoint?.contains('[') == true },
                     ),
                 networkIpv6 = networkIpv6,
             )
@@ -849,6 +902,12 @@ class TunnelBackend(
         log.d { "DNS Bootstrap mode detail: ${UrlParse.redactCredentials(mode.toString())}" }
     }
 
+    override suspend fun setPacketTtl(ttl: Int?) {
+        val value = ttl?.takeIf { it in 1..255 } ?: 0
+        VpnBackend.setPacketTtl(value)
+        log.i { "Packet TTL set to ${if (value == 0) "system default" else value}" }
+    }
+
     override suspend fun stopAllActiveTunnels() = tunnelMutex.withLock {
         val vpnIds =
             _status.value.activeTunnels
@@ -932,6 +991,131 @@ class TunnelBackend(
         )
     }
 
+    /**
+     * Recovery features for a multihop entry. Bouncing stays with the exit's recovery, which
+     * restarts both hops.
+     */
+    private fun entryRecoveryFeature(active: ActiveTunnel): Tunnel.Feature.Recovery {
+        val hasDynamicEndpoints = active.outerConfig?.hasDynamicEndpoints() == true
+        val tunnel = active.tunnel
+        val ipv6Restore =
+            (tunnel?.entryIpStrategy as? Tunnel.IpStrategy.PreferIpv6)?.recoveryEnabled ?: false
+        return Tunnel.Feature.Recovery(
+            seamlessRecovery = false,
+            dynamicDnsRecovery = hasDynamicEndpoints && tunnel?.entryDynamicDnsRecovery == true,
+            ipv4Fallback = hasDynamicEndpoints,
+            ipv6Recovery = hasDynamicEndpoints && ipv6Restore,
+            ipv6Fallback = hasDynamicEndpoints,
+        )
+    }
+
+    private fun recoverySnapshots(
+        tunnelId: Int,
+        networkIpv6: (ActiveTunnel, Ipv6Support) -> Ipv6Support,
+        recovery: (ActiveTunnel) -> Tunnel.Feature.Recovery,
+    ): Flow<TunnelRecovery.Snapshot> =
+        combine(
+                status.mapNotNull { it.activeTunnels[tunnelId] },
+                networkMonitor.networkState.filterNotNull(),
+                powerManager.powerState,
+            ) { active, network, power ->
+                TunnelRecovery.Snapshot(
+                    shouldArmFailureRecovery = active.shouldArmFailureRecovery(network.isUsable),
+                    shouldKeepFailureRecoveryEpisode =
+                        active.shouldKeepFailureRecoveryEpisode(network.isUsable),
+                    transportHealthy = active.isTransportHealthy(),
+                    bootstrapPending =
+                        active.bootstrapState is BootstrapState.ResolvingDns ||
+                            active.bootstrapState is BootstrapState.UpdatingPeers,
+                    lastResolvedPeers = active.lastBootstrapResolution?.peerKeyResults,
+                    networkIpv6 = networkIpv6(active, network.ipv6Support()),
+                    activeNetworkKey = network.key,
+                    networkValidated = network.isValidated,
+                    deviceAwake = power.awake,
+                    wakeEpoch = power.wakeCount,
+                    recovery = recovery(active),
+                )
+            }
+            .distinctUntilChanged()
+
+    private suspend fun resolveFreshFor(
+        tunnelId: Int,
+        mode: BackendMode,
+    ): BootstrapResolution? {
+        val active = _status.value.activeTunnels[tunnelId] ?: return null
+        return try {
+            withTimeout(FRESH_RESOLVE_TIMEOUT) {
+                endpointResolver.resolve(mode, active.getRuntimeTunnelDnsConfig())
+            }
+        } catch (_: TimeoutCancellationException) {
+            log.w { "Recovery Resolve: fresh peer resolve timed out for tunnel $tunnelId" }
+            null
+        }
+    }
+
+    private fun exitRecoveryHost(tunnel: Tunnel, mode: BackendMode) =
+        object : TunnelRecovery.Host {
+            // The exit's peers are reached through the entry tunnel when there is one
+            override fun observe() =
+                recoverySnapshots(
+                    tunnel.id,
+                    networkIpv6 = { active, network ->
+                        peerIpv6Support(active.outerConfig, network)
+                    },
+                    recovery = { liveRecoveryFeature(it, mode) },
+                )
+
+            override suspend fun getActiveConfig(): ActiveConfig? {
+                val handle = byTunnelId[tunnel.id] ?: return null
+                return engine.getActiveConfig(handle, mode)
+            }
+
+            override suspend fun resolveFresh() = resolveFreshFor(tunnel.id, mode)
+
+            override suspend fun updatePeers(peers: List<PeerSection>) {
+                val handle = byTunnelId[tunnel.id] ?: return
+                engine.updatePeers(handle, mode, peers)
+            }
+
+            override suspend fun bounce(withFreshResolution: Boolean): Boolean =
+                bounceTunnelDevice(tunnel.id, withFreshResolution)
+
+            override fun updateActiveTunnel(transform: (ActiveTunnel) -> ActiveTunnel) =
+                this@TunnelBackend.updateActiveTunnel(tunnel.id, transform)
+
+            override suspend fun emit(event: TunnelEvent) = _events.emit(event)
+        }
+
+    private fun entryRecoveryHost(tunnel: Tunnel, mode: BackendMode, outer: Config) =
+        object : TunnelRecovery.Host {
+            override fun observe() =
+                recoverySnapshots(
+                    tunnel.id,
+                    networkIpv6 = { _, network -> network },
+                    recovery = ::entryRecoveryFeature,
+                )
+
+            override suspend fun getActiveConfig(): ActiveConfig? {
+                val handle = byTunnelId[tunnel.id] ?: return null
+                return engine.getOuterActiveConfig(handle)
+            }
+
+            override suspend fun resolveFresh() = resolveFreshFor(tunnel.id, mode.withConfig(outer))
+
+            override suspend fun updatePeers(peers: List<PeerSection>) {
+                val handle = byTunnelId[tunnel.id] ?: return
+                engine.updateOuterPeers(handle, outer, peers)
+            }
+
+            // Never called, the entry's recovery has seamless recovery off
+            override suspend fun bounce(withFreshResolution: Boolean): Boolean = false
+
+            override fun updateActiveTunnel(transform: (ActiveTunnel) -> ActiveTunnel) =
+                this@TunnelBackend.updateActiveTunnel(tunnel.id, transform)
+
+            override suspend fun emit(event: TunnelEvent) = _events.emit(event)
+        }
+
     private fun startTunnelJobs(tunnel: Tunnel, mode: BackendMode): Job {
         return scope.launch {
             log.i { "Tunnel jobs started for tunnel ${tunnel.id} (${tunnel.name})" }
@@ -946,7 +1130,16 @@ class TunnelBackend(
                                     return engine.getActiveConfig(handle, mode)
                                 }
 
-                                override fun updateActiveConfig(config: ActiveConfig?) {
+                                override suspend fun getOuterActiveConfig(): ActiveConfig? {
+                                    if (activeOuterConfig(tunnel.id) == null) return null
+                                    val handle = byTunnelId[tunnel.id] ?: return null
+                                    return engine.getOuterActiveConfig(handle)
+                                }
+
+                                override fun updateActiveConfig(
+                                    config: ActiveConfig?,
+                                    outer: ActiveConfig?,
+                                ) {
                                     val dnsStatus =
                                         byTunnelId[tunnel.id]?.let {
                                             TunnelDnsStatus.parse(getDnsStatus(it))
@@ -954,6 +1147,7 @@ class TunnelBackend(
                                     updateActiveTunnel(tunnel.id) {
                                         it.copy(
                                             activeConfig = config,
+                                            outerActiveConfig = outer,
                                             lastStatsAtMs = System.currentTimeMillis(),
                                             dnsStatus = dnsStatus,
                                         )
@@ -975,109 +1169,36 @@ class TunnelBackend(
                                             ?.intervalSeconds ?: 3
                                     return seconds.seconds
                                 }
+
+                                override fun isInteractive(): Boolean = powerManager.isInteractive()
+
+                                override suspend fun awaitInteractive() {
+                                    powerManager.powerState.first { powerManager.isInteractive() }
+                                }
                             },
                     )
                 monitor.start(this)
 
-                val recovery =
-                    TunnelRecovery(
+                TunnelRecovery(
                         tunnelId = tunnel.id,
-                        mode = mode,
+                        config = mode.config,
                         stabilizeWindow =
                             TunnelRecovery.TUNNEL_HEALTH_STABILIZE_WINDOW_MILLIS.milliseconds,
-                        host =
-                            object : TunnelRecovery.Host {
-                                override fun observe(): Flow<TunnelRecovery.Snapshot> =
-                                    combine(
-                                            status.mapNotNull { it.activeTunnels[tunnel.id] },
-                                            networkMonitor.networkState.filterNotNull(),
-                                            powerManager.powerState,
-                                        ) { active, network, power ->
-                                            TunnelRecovery.Snapshot(
-                                                shouldArmFailureRecovery =
-                                                    active.shouldArmFailureRecovery(
-                                                        network.isUsable,
-                                                    ),
-                                                shouldKeepFailureRecoveryEpisode =
-                                                    active.shouldKeepFailureRecoveryEpisode(
-                                                        network.isUsable,
-                                                    ),
-                                                transportHealthy = active.isTransportHealthy(),
-                                                bootstrapPending =
-                                                    active.bootstrapState is
-                                                        BootstrapState.ResolvingDns ||
-                                                        active.bootstrapState is
-                                                            BootstrapState.UpdatingPeers,
-                                                lastResolvedPeers =
-                                                    active.lastBootstrapResolution?.peerKeyResults,
-                                                // Recovery only moves this tunnel's own peers,
-                                                // which a multihop exit reaches through its
-                                                // entry tunnel.
-                                                networkIpv6 =
-                                                    peerIpv6Support(
-                                                        active.outerConfig,
-                                                        network.ipv6Support(),
-                                                    ),
-                                                activeNetworkKey = network.key,
-                                                networkValidated = network.isValidated,
-                                                deviceAwake = power.awake,
-                                                wakeEpoch = power.wakeCount,
-                                                recovery = liveRecoveryFeature(active, mode),
-                                            )
-                                        }
-                                        .distinctUntilChanged()
-
-                                override suspend fun getActiveConfig(): ActiveConfig? {
-                                    val handle = byTunnelId[tunnel.id] ?: return null
-                                    return engine.getActiveConfig(handle, mode)
-                                }
-
-                                override suspend fun resolveFresh(): BootstrapResolution? {
-                                    val active =
-                                        _status.value.activeTunnels[tunnel.id] ?: return null
-                                    val runtimeTunnelDnsConfig = active.getRuntimeTunnelDnsConfig()
-                                    return try {
-                                        withTimeout(FRESH_RESOLVE_TIMEOUT) {
-                                            endpointResolver.resolve(
-                                                mode,
-                                                runtimeTunnelDnsConfig,
-                                            )
-                                        }
-                                    } catch (_: TimeoutCancellationException) {
-                                        log.w {
-                                            "Recovery Resolve: fresh peer resolve timed out for tunnel ${tunnel.id}"
-                                        }
-                                        null
-                                    }
-                                }
-
-                                override suspend fun updatePeers(peers: List<PeerSection>) {
-                                    val handle = byTunnelId[tunnel.id] ?: return
-                                    engine.updatePeers(handle, mode, peers)
-                                }
-
-                                override suspend fun bounce(withFreshResolution: Boolean): Boolean {
-                                    return bounceTunnelDevice(
-                                        tunnel.id,
-                                        withFreshResolution,
-                                    )
-                                }
-
-                                override fun updateActiveTunnel(
-                                    transform: (ActiveTunnel) -> ActiveTunnel,
-                                ) {
-                                    this@TunnelBackend.updateActiveTunnel(
-                                        tunnel.id,
-                                        transform,
-                                    )
-                                }
-
-                                override suspend fun emit(event: TunnelEvent) {
-                                    _events.emit(event)
-                                }
-                            },
+                        host = exitRecoveryHost(tunnel, mode),
                     )
-                recovery.start(this)
+                    .start(this)
+                // A multihop entry gets its own recovery, with its own settings, for its own peers
+                activeOuterConfig(tunnel.id)?.let { outer ->
+                    TunnelRecovery(
+                            tunnelId = tunnel.id,
+                            config = outer,
+                            stabilizeWindow =
+                                TunnelRecovery.TUNNEL_HEALTH_STABILIZE_WINDOW_MILLIS.milliseconds,
+                            host = entryRecoveryHost(tunnel, mode, outer),
+                            logTag = "TunnelRecovery/entry",
+                        )
+                        .start(this)
+                }
                 awaitCancellation()
             }
         }

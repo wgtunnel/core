@@ -8,6 +8,8 @@ internal object DesktopFirewallNative {
 
     @JvmStatic external fun release(acrossReboot: Int): Int
 
+    @JvmStatic external fun setAcrossReboot(enabled: Int): Int
+
     @JvmStatic external fun purge(): Int
 
     @JvmStatic external fun setInstanceName(name: String): Int
@@ -50,6 +52,14 @@ object DesktopFirewall {
      */
     fun release(acrossReboot: Boolean = false): Boolean =
         available && DesktopFirewallNative.release(if (acrossReboot) 1 else 0) == 0
+
+    /**
+     * Keeps the kill switch's rules through a reboot while it is on, so a crash or power loss can't
+     * drop them. Only Windows can, elsewhere the daemon puts them back at boot. Set before the kill
+     * switch is enforced, and whenever restore on boot changes.
+     */
+    fun setAcrossReboot(enabled: Boolean): Boolean =
+        available && DesktopFirewallNative.setAcrossReboot(if (enabled) 1 else 0) == 0
 
     /** Removes every kill switch rule, including ones an earlier daemon left. */
     fun purge(): Boolean = available && DesktopFirewallNative.purge() == 0

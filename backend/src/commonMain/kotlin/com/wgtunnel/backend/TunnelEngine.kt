@@ -25,4 +25,9 @@ internal interface TunnelEngine {
     suspend fun updatePeers(handle: Int, mode: BackendMode, peers: List<PeerSection>)
 
     suspend fun getActiveConfig(handle: Int, mode: BackendMode): ActiveConfig?
+
+    /** Updates a multihop entry device's peers in place. [outer] supplies its interface. */
+    suspend fun updateOuterPeers(handle: Int, outer: Config, peers: List<PeerSection>)
+
+    suspend fun getOuterActiveConfig(handle: Int): ActiveConfig?
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/wgtunnel/backend/bootstrap/bypass"
 	"github.com/wgtunnel/backend/dns/transport"
 	platform "github.com/wgtunnel/backend/dns/transport/local"
+	"github.com/wgtunnel/backend/log"
 	"github.com/wgtunnel/backend/tunwrap/dns"
 	"github.com/wgtunnel/backend/tunwrap/ownflows"
 	wrap "github.com/wgtunnel/backend/tunwrap/tun"
@@ -28,6 +29,7 @@ func MaybeWrapTUN(base tun.Device, dnsConfigJSON string, routes []netip.Prefix) 
 // upstream queries go through WG (netstack) or the tunnel-bound OS dialer.
 func MaybeWrapTUNDial(base tun.Device, dnsConfigJSON string, dial DialContextFunc) (tun.Device, error) {
 	if strings.TrimSpace(dnsConfigJSON) == "" {
+		log.Debug("TunnelDNS", "tunnel dns: off")
 		return base, nil
 	}
 	cfg, err := dns.ParseTunnelDNSConfig(dnsConfigJSON)
@@ -38,6 +40,7 @@ func MaybeWrapTUNDial(base tun.Device, dnsConfigJSON string, dial DialContextFun
 	if cfg == nil {
 		return base, nil
 	}
+	log.Debug("TunnelDNS", "%s", cfg.Summary())
 
 	var local transport.Transport
 	if needsLocal(cfg) {
@@ -48,10 +51,14 @@ func MaybeWrapTUNDial(base tun.Device, dnsConfigJSON string, dial DialContextFun
 	if err != nil || pathMTU <= 0 {
 		pathMTU = 1280
 	}
-	// Lookups to the upstream resolver must not be hijacked back into the
-	// engine, that would loop through the transport being resolved.
+	// Connections the engine opens itself are exempt from the hijack: lookups
+	// to the upstream resolver would loop through the transport being
+	// resolved, and Block would drop a DoT upstream that has no literal IP.
 	ownFlows := ownflows.New()
-	engine, err := Setup(cfg, local, dial, ownFlows.Wrap(dial), pathMTU)
+	if dial != nil {
+		dial = ownFlows.Wrap(dial)
+	}
+	engine, err := Setup(cfg, local, dial, pathMTU)
 	if err != nil {
 		base.Close()
 		return nil, err
@@ -61,9 +68,12 @@ func MaybeWrapTUNDial(base tun.Device, dnsConfigJSON string, dial DialContextFun
 	}
 
 	// Setting to prevent repeat hijacking of plain tunnel dns for the configured addresses
-	var passthrough []netip.Addr
-	if cfg.DefaultTransport == "plain" {
+	var passthrough, passthroughDoT []netip.Addr
+	switch cfg.DefaultTransport {
+	case "plain":
 		passthrough = wrap.UpstreamIPs(cfg.Upstream)
+	case "dot":
+		passthroughDoT = wrap.UpstreamIPs(cfg.Upstream)
 	}
 
 	ft, err := wrap.NewWrapperTUN(
@@ -74,6 +84,7 @@ func MaybeWrapTUNDial(base tun.Device, dnsConfigJSON string, dial DialContextFun
 		cfg.ForeignDNSPolicy,
 		cfg.LocalSuffixes,
 		passthrough,
+		passthroughDoT,
 		ownFlows,
 	)
 	if err != nil {

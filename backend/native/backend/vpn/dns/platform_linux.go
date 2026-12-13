@@ -98,7 +98,7 @@ func RevertDNS(ctx context.Context, iface string) error {
 }
 
 // ReadUnderlayDNS returns underlay nameservers as host:port for the physical interface.
-// Order: systemd-resolved, NetworkManager fallback
+// Order: resolved link, NetworkManager device, resolved global, resolv.conf
 // Returns (nil, nil) when none found.
 func ReadUnderlayDNS(ctx context.Context, ifIndex uint32, ifName string) ([]string, error) {
 	if err := ctx.Err(); err != nil {
@@ -125,6 +125,15 @@ func ReadUnderlayDNS(ctx context.Context, ifIndex uint32, ifName string) ([]stri
 			if err == nil && len(servers) > 0 {
 				return servers, nil
 			}
+		}
+	}
+
+	// Links without DNS of their own use resolved's global servers
+	if r, err := linux.OpenResolved(); err == nil {
+		defer r.Close()
+		servers, err := r.GlobalDNSHostPorts(ctx)
+		if err == nil && len(servers) > 0 {
+			return servers, nil
 		}
 	}
 

@@ -1,5 +1,7 @@
 package com.wgtunnel.backend.autotunnel
 
+import kotlin.time.Duration
+
 enum class AutoTunnelNetworkType {
     WIFI,
     ETHERNET,
@@ -33,6 +35,8 @@ data class AutoTunnelPolicy(
     val disableTunnelOnCaptivePortal: Boolean = false,
     val trustedNetworkSsids: List<String> = emptyList(),
     val trustedNetworkBssids: List<String> = emptyList(),
+    // How long a Wi-Fi must stay connected before auto tunnel stops tunnels for it
+    val wifiStopDelay: Duration = Duration.ZERO,
 )
 
 data class AutoTunnelTunnel(
