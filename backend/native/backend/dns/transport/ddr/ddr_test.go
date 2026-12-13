@@ -309,3 +309,80 @@ func TestDialGoesThroughDialFunc(t *testing.T) {
 		t.Error("designated resolver not reached through Dial")
 	}
 }
+
+func TestExpectedNameIsAuthenticated(t *testing.T) {
+	srv, addr, _ := dohServer(t)
+	plain := designating(t, record(addr))
+
+	// The certificate is valid for example.com and its CA is trusted.
+	tr := newTransport("192.0.2.1", plain, roots(srv))
+	tr.ServerName = "Example.com."
+	defer tr.Close()
+	if got := ask(t, tr); got != viaDoH {
+		t.Fatalf("answer via %s, want the expected server", got)
+	}
+}
+
+func exchangeErr(tr *Transport) error {
+	q := new(dns.Msg)
+	q.SetQuestion("host.example.", dns.TypeA)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := tr.Exchange(ctx, q)
+	return err
+}
+
+func TestExpectedNameNeverFallsBackToPlain(t *testing.T) {
+	srv, addr, hits := dohServer(t)
+
+	// Same private address, which would do without a name. The untrusted
+	// certificate must still be refused, and nothing may go out in plain.
+	untrusted := newTransport("127.0.0.1", designating(t, record(addr)), x509.NewCertPool())
+	untrusted.ServerName = "example.com"
+	defer untrusted.Close()
+	if err := exchangeErr(untrusted); err == nil {
+		t.Error("untrusted certificate accepted for the expected name")
+	}
+
+	// A designation for another name is not the expected server.
+	other := newTransport("127.0.0.1", designating(t, record(addr)), roots(srv))
+	other.ServerName = "dns.other.example"
+	defer other.Close()
+	if err := exchangeErr(other); err == nil {
+		t.Error("query answered although the expected server was not designated")
+	}
+
+	// No designation at all.
+	none := newTransport("127.0.0.1", designating(t), roots(srv))
+	none.ServerName = "example.com"
+	defer none.Close()
+	if err := exchangeErr(none); err == nil {
+		t.Error("query answered in plain although a server name is expected")
+	}
+	if hits.Load() != 0 {
+		t.Errorf("designated resolver answered %d queries, want none", hits.Load())
+	}
+}
+
+func TestDeadResolverDoesNotDelayAWorkingOne(t *testing.T) {
+	_, addr, _ := dohServer(t)
+	working := designating(t, record(addr))
+	dead := &fakePlain{answer: func(*dns.Msg) (*dns.Msg, error) {
+		time.Sleep(queryTimeout)
+		return nil, errors.New("timeout")
+	}}
+	tr := New([]Resolver{
+		{Addr: netip.MustParseAddr("127.0.0.1"), Plain: working},
+		{Addr: netip.MustParseAddr("10.0.0.2"), Plain: dead},
+	}, working, nil)
+	tr.RootCAs = x509.NewCertPool()
+	defer tr.Close()
+
+	start := time.Now()
+	if got := ask(t, tr); got != viaDoH {
+		t.Fatalf("answer via %s, want the designated resolver", got)
+	}
+	if time.Since(start) > queryTimeout/2 || dead.count() != 0 {
+		t.Errorf("waited on the dead resolver: %s, %d queries", time.Since(start), dead.count())
+	}
+}

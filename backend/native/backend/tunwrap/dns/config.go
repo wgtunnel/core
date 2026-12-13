@@ -78,7 +78,8 @@ func (c *TunnelDNSConfig) Validate() error {
 
 	case "ddr":
 		// Upstream holds the plain resolvers that are asked for their
-		// designated encrypted resolver.
+		// designated encrypted resolver. ServerName is optional and limits
+		// which one is accepted.
 		if err := requireUpstream(c.Upstream); err != nil {
 			return err
 		}

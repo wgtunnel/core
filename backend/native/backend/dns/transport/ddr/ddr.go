@@ -5,6 +5,10 @@
 // designation that connects and passes the RFC's certificate check carries
 // all queries from then on. With none, queries stay on plain DNS to the same
 // resolvers, which is what they would have used without this transport.
+//
+// The designation comes over plain DNS, so the RFC's checks are the only
+// thing vouching for it. ServerName replaces them with a name the user
+// expects: only that server is accepted, and nothing goes out in plain.
 package ddr
 
 import (
@@ -15,6 +19,7 @@ import (
 	"net"
 	"net/netip"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -64,6 +69,9 @@ type Transport struct {
 	Dial DialFunc
 	// RootCAs verifies designated resolvers, nil uses the system roots.
 	RootCAs *x509.CertPool
+	// ServerName, when set, is the only designated resolver accepted. Its
+	// certificate must be valid for that name, and there is no plain fallback.
+	ServerName string
 
 	mu       sync.Mutex
 	cur      *selection
@@ -93,6 +101,9 @@ func (t *Transport) Exchange(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 		return nil, err
 	}
 	if sel.up == nil {
+		if t.pinned() {
+			return nil, fmt.Errorf("ddr: no usable designated resolver named %s", t.ServerName)
+		}
 		return t.Fallback.Exchange(ctx, msg)
 	}
 	resp, err := sel.up.Exchange(ctx, msg)
@@ -191,79 +202,112 @@ func (t *Transport) report(sel *selection, err error) {
 	}
 }
 
+// discover goes through the resolvers in order and stops at the first one
+// with a designation that works, so a resolver that is down costs nothing
+// once an earlier one has delivered.
 func (t *Transport) discover(ctx context.Context, prev *selection, trustPrev bool) *selection {
 	var (
-		found    []Designation
-		ttl      time.Duration
+		offered  int
+		probes   int
 		answered bool
 	)
 	for _, r := range t.Resolvers {
+		if ctx.Err() != nil {
+			break
+		}
 		qctx, cancel := context.WithTimeout(ctx, queryTimeout)
-		ds, recTTL, err := discover(qctx, r.Plain, r.Addr)
+		found, ttl, err := discover(qctx, r.Plain, r.Addr)
 		cancel()
 		if err != nil {
 			log.Debug(tag, "resolver %s: %v", r.Addr, err)
 			continue
 		}
 		answered = true
-		found = append(found, ds...)
-		if recTTL > 0 && (ttl == 0 || recTTL < ttl) {
-			ttl = recTTL
-		}
-	}
-	// Designations on the resolver's own address first: they need nothing
-	// the plain resolver did not already have. Priority order is kept within.
-	sort.SliceStable(found, func(i, j int) bool {
-		return found[i].Opportunistic() && !found[j].Opportunistic()
-	})
-	expires := t.now().Add(min(max(ttl, minTTL), maxTTL))
+		found = t.accepted(found)
+		offered += len(found)
+		// Designations on the resolver's own address first: they need nothing
+		// the plain resolver did not already have. Priority order is kept within.
+		sort.SliceStable(found, func(i, j int) bool {
+			return found[i].Opportunistic() && !found[j].Opportunistic()
+		})
+		expires := t.now().Add(min(max(ttl, minTTL), maxTTL))
 
-	if prev != nil && prev.up != nil && trustPrev {
+		if prev != nil && prev.up != nil && trustPrev {
+			for _, d := range found {
+				if d == prev.d {
+					return &selection{d: prev.d, up: prev.up, expires: expires}
+				}
+			}
+		}
+
 		for _, d := range found {
-			if d == prev.d {
-				return &selection{d: prev.d, up: prev.up, expires: expires}
+			if probes == maxProbes || ctx.Err() != nil {
+				break
 			}
+			probes++
+			up := t.upstream(d)
+			pctx, cancel := context.WithTimeout(ctx, probeTimeout)
+			err := probe(pctx, up)
+			cancel()
+			if err == nil {
+				log.Debug(tag, "using %s (%s), designated by %s", d, t.mode(d), d.Resolver)
+				return &selection{d: d, up: up, expires: expires}
+			}
+			log.Debug(tag, "%s not usable: %v", d, err)
+			_ = up.Close()
 		}
 	}
 
-	for i, d := range found {
-		if i == maxProbes || ctx.Err() != nil {
-			break
-		}
-		up := t.upstream(d)
-		pctx, cancel := context.WithTimeout(ctx, probeTimeout)
-		err := probe(pctx, up)
-		cancel()
-		if err == nil {
-			mode := "verified"
-			if d.Opportunistic() {
-				mode = "opportunistic"
-			}
-			log.Debug(tag, "using %s (%s), designated by %s", d, mode, d.Resolver)
-			return &selection{d: d, up: up, expires: expires}
-		}
-		log.Debug(tag, "%s not usable: %v", d, err)
-		_ = up.Close()
+	outcome := "staying on plain DNS"
+	if t.pinned() {
+		outcome = "DNS fails until " + t.ServerName + " is designated"
 	}
-
-	if !answered {
-		log.Debug(tag, "no resolver answered, staying on plain DNS for %s", retryAfter)
+	if !answered || t.pinned() {
+		// Nothing resolves in the pinned case, so look again soon.
+		log.Debug(tag, "no usable designated resolver (%d offered, resolver answered=%t), %s, retry in %s", offered, answered, outcome, retryAfter)
 		return &selection{expires: t.now().Add(retryAfter)}
 	}
-	log.Debug(tag, "no usable designated resolver (%d offered), staying on plain DNS", len(found))
+	log.Debug(tag, "no usable designated resolver (%d offered), %s", offered, outcome)
 	return &selection{expires: t.now().Add(noneTTL)}
+}
+
+func (t *Transport) pinned() bool { return t.ServerName != "" }
+
+// accepted drops designations other than the pinned server, if there is one.
+func (t *Transport) accepted(found []Designation) []Designation {
+	if !t.pinned() {
+		return found
+	}
+	want := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(t.ServerName)), ".")
+	out := found[:0]
+	for _, d := range found {
+		if d.Target == want {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func (t *Transport) mode(d Designation) string {
+	switch {
+	case t.pinned():
+		return "expected name"
+	case d.Opportunistic():
+		return "opportunistic"
+	}
+	return "verified"
 }
 
 func (t *Transport) upstream(d Designation) transport.Transport {
 	if d.Proto == protoDoT {
 		up := dot.New([]string{d.Addr.String()}, d.Target)
 		up.DialContext = t.dial
-		up.TLSConfig = tlsConfig(d, t.RootCAs)
+		up.TLSConfig = tlsConfig(d, t.RootCAs, t.pinned())
 		return up
 	}
 	up := doh.New([]string{"https://" + d.Addr.String() + d.Path}, d.Target)
 	up.DialContext = t.dial
-	up.TLSConfig = tlsConfig(d, t.RootCAs)
+	up.TLSConfig = tlsConfig(d, t.RootCAs, t.pinned())
 	return up
 }
 

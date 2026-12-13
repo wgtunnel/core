@@ -12,7 +12,13 @@ import (
 // address, which proves the resolver that pointed here is the one in control
 // of it. A designation that qualifies as opportunistic is accepted without
 // that, as it is the same private address plain DNS would have gone to.
-func tlsConfig(d Designation, roots *x509.CertPool) *tls.Config {
+//
+// With pinned set the user named the server they expect, so the name is the
+// trust anchor: the usual check of the chain and that name, nothing less.
+func tlsConfig(d Designation, roots *x509.CertPool, pinned bool) *tls.Config {
+	if pinned {
+		return &tls.Config{ServerName: d.Target, MinVersion: tls.VersionTLS12, RootCAs: roots}
+	}
 	return &tls.Config{
 		ServerName: d.Target,
 		MinVersion: tls.VersionTLS12,

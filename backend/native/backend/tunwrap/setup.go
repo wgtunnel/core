@@ -148,5 +148,8 @@ func ddrTransport(cfg *dns.TunnelDNSConfig, dial, resolverDial DialContextFunc, 
 		all = append(all, ap.String())
 		resolvers = append(resolvers, ddr.Resolver{Addr: ap.Addr(), Plain: newPlain([]string{ap.String()})})
 	}
-	return ddr.New(resolvers, newPlain(all), ddr.DialFunc(dial))
+	t := ddr.New(resolvers, newPlain(all), ddr.DialFunc(dial))
+	// Optional for ddr: the one designated resolver the user accepts.
+	t.ServerName = strings.TrimSpace(cfg.ServerName)
+	return t
 }
