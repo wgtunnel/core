@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/wgtunnel/backend/dns/status"
 	"github.com/wgtunnel/backend/dns/transport"
 	"github.com/wgtunnel/backend/dns/transport/doh"
 	"github.com/wgtunnel/backend/dns/transport/dot"
@@ -38,8 +39,12 @@ const (
 	maxTTL = 1 * time.Hour
 	// noneTTL is how long "no designated resolver" is kept.
 	noneTTL = 5 * time.Minute
-	// retryAfter is used when no plain resolver answered at all.
+	// retryAfter is how soon a pinned server that was not offered is looked
+	// for again, as nothing resolves in the meantime.
 	retryAfter = 15 * time.Second
+	// unreachableRetry is used when no plain resolver answered at all, which
+	// is the normal state until the tunnel has finished its handshake.
+	unreachableRetry = 2 * time.Second
 
 	discoverTimeout = 15 * time.Second
 	queryTimeout    = 3 * time.Second
@@ -87,6 +92,8 @@ type selection struct {
 	d       Designation
 	up      transport.Transport
 	expires time.Time
+	// answered is false when no plain resolver could be asked.
+	answered bool
 }
 
 func New(resolvers []Resolver, fallback transport.Transport, dial DialFunc) *Transport {
@@ -235,7 +242,7 @@ func (t *Transport) discover(ctx context.Context, prev *selection, trustPrev boo
 		if prev != nil && prev.up != nil && trustPrev {
 			for _, d := range found {
 				if d == prev.d {
-					return &selection{d: prev.d, up: prev.up, expires: expires}
+					return &selection{d: prev.d, up: prev.up, expires: expires, answered: true}
 				}
 			}
 		}
@@ -251,7 +258,7 @@ func (t *Transport) discover(ctx context.Context, prev *selection, trustPrev boo
 			cancel()
 			if err == nil {
 				log.Debug(tag, "using %s (%s), designated by %s", d, t.mode(d), d.Resolver)
-				return &selection{d: d, up: up, expires: expires}
+				return &selection{d: d, up: up, expires: expires, answered: true}
 			}
 			log.Debug(tag, "%s not usable: %v", d, err)
 			_ = up.Close()
@@ -262,13 +269,16 @@ func (t *Transport) discover(ctx context.Context, prev *selection, trustPrev boo
 	if t.pinned() {
 		outcome = "DNS fails until " + t.ServerName + " is designated"
 	}
-	if !answered || t.pinned() {
-		// Nothing resolves in the pinned case, so look again soon.
-		log.Debug(tag, "no usable designated resolver (%d offered, resolver answered=%t), %s, retry in %s", offered, answered, outcome, retryAfter)
-		return &selection{expires: t.now().Add(retryAfter)}
+	if !answered {
+		log.Debug(tag, "no resolver answered, retry in %s", unreachableRetry)
+		return &selection{expires: t.now().Add(unreachableRetry)}
+	}
+	if t.pinned() {
+		log.Debug(tag, "no usable designated resolver (%d offered), %s, retry in %s", offered, outcome, retryAfter)
+		return &selection{expires: t.now().Add(retryAfter), answered: true}
 	}
 	log.Debug(tag, "no usable designated resolver (%d offered), %s", offered, outcome)
-	return &selection{expires: t.now().Add(noneTTL)}
+	return &selection{expires: t.now().Add(noneTTL), answered: true}
 }
 
 func (t *Transport) pinned() bool { return t.ServerName != "" }
@@ -291,11 +301,44 @@ func (t *Transport) accepted(found []Designation) []Designation {
 func (t *Transport) mode(d Designation) string {
 	switch {
 	case t.pinned():
-		return "expected name"
+		return "expected_name"
 	case d.Opportunistic():
 		return "opportunistic"
 	}
 	return "verified"
+}
+
+// Upstream describes the server in use, for the status shown to the user.
+func (t *Transport) Upstream() status.Upstream {
+	t.mu.Lock()
+	cur := t.cur
+	t.mu.Unlock()
+
+	switch {
+	case cur == nil:
+		return status.Upstream{Discovery: "pending"}
+	case cur.up != nil:
+		up := status.Upstream{
+			Protocol:  cur.d.Proto,
+			Server:    cur.d.Target,
+			Address:   cur.d.Addr.String(),
+			Security:  status.Authenticated,
+			Discovery: t.mode(cur.d),
+		}
+		if up.Discovery == "opportunistic" {
+			up.Security = status.Opportunistic
+		}
+		return up
+	}
+	up := status.Upstream{Discovery: "none"}
+	if !cur.answered {
+		up.Discovery = "unreachable"
+	}
+	if !t.pinned() {
+		up.Protocol = "plain"
+		up.Security = status.Unencrypted
+	}
+	return up
 }
 
 func (t *Transport) upstream(d Designation) transport.Transport {

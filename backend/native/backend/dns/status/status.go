@@ -1,0 +1,185 @@
+// Package status describes what the tunnel DNS is doing right now, for the
+// app to show: which server answers, how it is protected, and whether
+// queries get through.
+package status
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+
+	"github.com/miekg/dns"
+	"github.com/wgtunnel/backend/dns/transport"
+)
+
+// Security levels of the upstream in use.
+const (
+	// Authenticated: encrypted, and the server proved who it is.
+	Authenticated = "authenticated"
+	// Opportunistic: encrypted, but the server's identity is not checked.
+	Opportunistic = "opportunistic"
+	Unencrypted   = "unencrypted"
+)
+
+// unhealthyAfter is how many queries in a row must fail before the status
+// stops saying DNS works. One lost query is not worth a warning.
+const unhealthyAfter = 3
+
+// Upstream is the server queries go to.
+type Upstream struct {
+	// Protocol in use: doh, dot, plain or system. Empty while none is chosen.
+	Protocol string `json:"protocol,omitempty"`
+	// Server is the name the server is known by, when it has one.
+	Server string `json:"server,omitempty"`
+	// Address is the server's IP address and port.
+	Address  string `json:"address,omitempty"`
+	Security string `json:"security,omitempty"`
+	// Discovery says how an automatically discovered server was accepted,
+	// or why there is none: verified, expected_name, opportunistic, none,
+	// unreachable or pending.
+	Discovery string `json:"discovery,omitempty"`
+}
+
+// Status is Upstream plus how queries through it are doing.
+type Status struct {
+	// Mode is the configured transport, which for ddr differs from Protocol.
+	Mode string `json:"mode"`
+	Upstream
+	Healthy   bool   `json:"healthy"`
+	Queries   uint64 `json:"queries"`
+	Failures  uint64 `json:"failures"`
+	LastError string `json:"lastError,omitempty"`
+}
+
+// Describer is implemented by transports that pick their upstream while
+// running. The others are described by whoever configured them.
+type Describer interface {
+	Upstream() Upstream
+}
+
+// Tracked wraps a transport and keeps its Status.
+type Tracked struct {
+	transport.Transport
+	mode   string
+	static Upstream
+
+	queries  atomic.Uint64
+	failures atomic.Uint64
+	streak   atomic.Uint32
+	lastErr  atomic.Pointer[string]
+	dialed   atomic.Pointer[string]
+}
+
+// Track wraps t. up describes the upstream unless t is a Describer.
+func Track(mode string, t transport.Transport, up Upstream) *Tracked {
+	return &Tracked{Transport: t, mode: mode, static: up}
+}
+
+func (t *Tracked) Exchange(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
+	resp, err := t.Transport.Exchange(ctx, msg)
+	// A caller that gave up says nothing about the server.
+	if errors.Is(err, context.Canceled) {
+		return resp, err
+	}
+	t.queries.Add(1)
+	if err != nil {
+		t.failures.Add(1)
+		t.streak.Add(1)
+		s := err.Error()
+		t.lastErr.Store(&s)
+		return resp, err
+	}
+	t.streak.Store(0)
+	return resp, nil
+}
+
+// RecordDial returns dial with the address of each connection it opens kept
+// as the upstream address, for upstreams given by name.
+func (t *Tracked) RecordDial(
+	dial func(ctx context.Context, network, addr string) (net.Conn, error),
+) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if dial == nil {
+		return nil
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		if err == nil && c.RemoteAddr() != nil {
+			s := c.RemoteAddr().String()
+			t.dialed.Store(&s)
+		}
+		return c, err
+	}
+}
+
+func (t *Tracked) Status() Status {
+	up := t.static
+	if d, ok := t.Transport.(Describer); ok {
+		up = d.Upstream()
+	}
+	if up.Address == "" {
+		if a := t.dialed.Load(); a != nil {
+			up.Address = *a
+		}
+	}
+	s := Status{
+		Mode:     t.mode,
+		Upstream: up,
+		Healthy:  t.streak.Load() < unhealthyAfter,
+		Queries:  t.queries.Load(),
+		Failures: t.failures.Load(),
+	}
+	if e := t.lastErr.Load(); e != nil && !s.Healthy {
+		s.LastError = *e
+	}
+	return s
+}
+
+// Source reports the DNS status of one tunnel.
+type Source interface {
+	DNSStatus() (Status, bool)
+}
+
+var (
+	mu      sync.Mutex
+	sources = make(map[int32]Source)
+)
+
+// Register makes the status of a running tunnel available by its handle.
+// dev is the tunnel's device, anything that is not a Source is ignored.
+func Register(handle int32, dev any) {
+	src, ok := dev.(Source)
+	if !ok {
+		return
+	}
+	mu.Lock()
+	sources[handle] = src
+	mu.Unlock()
+}
+
+func Unregister(handle int32) {
+	mu.Lock()
+	delete(sources, handle)
+	mu.Unlock()
+}
+
+// JSON returns the status of the tunnel, or "" when it has no DNS engine.
+func JSON(handle int32) string {
+	mu.Lock()
+	src := sources[handle]
+	mu.Unlock()
+	if src == nil {
+		return ""
+	}
+	s, ok := src.DNSStatus()
+	if !ok {
+		return ""
+	}
+	b, err := json.Marshal(s)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}

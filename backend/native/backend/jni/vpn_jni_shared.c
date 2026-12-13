@@ -13,6 +13,7 @@ extern int startVpn(int handle, struct go_string ifname, int tun_fd,
 extern int updateVpnTunnelPeers(int handle, struct go_string config);
 extern int32_t allocateTunnelHandle(void);
 extern void releaseTunnelHandle(int32_t handle);
+extern char *getTunnelDnsStatus(int32_t handle);
 
 static JavaVM *g_vm;
 static jobject g_status_cb;
@@ -252,6 +253,22 @@ Java_com_wgtunnel_backend_VpnBackend_getConfig(JNIEnv *env, jclass c, jint handl
     }
     ret = (*env)->NewStringUTF(env, config);
     free(config);
+    return ret;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_wgtunnel_backend_TunnelBackend_getDnsStatus(JNIEnv *env, jclass c, jint handle)
+{
+    char *status;
+    jstring ret;
+    (void)c;
+
+    status = getTunnelDnsStatus((int32_t)handle);
+    if (status == NULL) {
+        return NULL;
+    }
+    ret = (*env)->NewStringUTF(env, status);
+    free(status);
     return ret;
 }
 

@@ -18,6 +18,7 @@ import com.wgtunnel.backend.model.dns.BootstrapResolution
 import com.wgtunnel.backend.model.dns.DnsBoostrapMode
 import com.wgtunnel.backend.model.dns.ResolvedHost
 import com.wgtunnel.backend.model.dns.TunnelDnsConfig
+import com.wgtunnel.backend.model.dns.TunnelDnsStatus
 import com.wgtunnel.backend.service.RuntimeManager
 import com.wgtunnel.backend.shell.ShellExecutor
 import com.wgtunnel.backend.state.ActiveTunnel
@@ -938,10 +939,15 @@ class TunnelBackend(
                                 }
 
                                 override fun updateActiveConfig(config: ActiveConfig?) {
+                                    val dnsStatus =
+                                        byTunnelId[tunnel.id]?.let {
+                                            TunnelDnsStatus.parse(getDnsStatus(it))
+                                        }
                                     updateActiveTunnel(tunnel.id) {
                                         it.copy(
                                             activeConfig = config,
                                             lastStatsAtMs = System.currentTimeMillis(),
+                                            dnsStatus = dnsStatus,
                                         )
                                     }
                                 }
@@ -1073,6 +1079,9 @@ class TunnelBackend(
 
     // Tells native that Kotlin applied status for the tunnel handle
     external fun ackStatus(handle: Int, code: Int)
+
+    // JSON of the tunnel's DNS status (TunnelDnsStatus), null without a DNS engine
+    external fun getDnsStatus(handle: Int): String?
 
     // Reserve a free native tunnel handle before start so status can be mapped first.
     external fun allocateTunnelHandle(): Int

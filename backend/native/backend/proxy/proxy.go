@@ -13,6 +13,7 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
 	wireproxyawg "github.com/artem-russkikh/wireproxy-awg"
 	"github.com/wgtunnel/backend/constants"
+	dnsstatus "github.com/wgtunnel/backend/dns/status"
 	handlepkg "github.com/wgtunnel/backend/handle"
 	"github.com/wgtunnel/backend/hop"
 	"github.com/wgtunnel/backend/ipc"
@@ -166,6 +167,7 @@ func startProxy(handle int32, ifName string, config string, uapiPath string, byp
 
 	tunnelMu.Lock()
 	virtualTunnelHandles[handle] = virtualTun
+	dnsstatus.Register(handle, deviceTUN)
 	cancelFuncs[handle] = tunnelCancel
 	tunnelMu.Unlock()
 
@@ -255,6 +257,7 @@ func turnProxyTunnelOff(virtualTunnelHandle int32) {
 	cancel := cancelFuncs[virtualTunnelHandle]
 
 	delete(virtualTunnelHandles, virtualTunnelHandle)
+	dnsstatus.Unregister(virtualTunnelHandle)
 	delete(cancelFuncs, virtualTunnelHandle)
 
 	tunnelMu.Unlock()

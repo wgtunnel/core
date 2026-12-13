@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/miekg/dns"
+	"github.com/wgtunnel/backend/dns/status"
 	"github.com/wgtunnel/backend/dns/transport"
 )
 
@@ -14,6 +15,7 @@ type Engine struct {
 	mu         sync.RWMutex
 	transports map[string]transport.Transport
 	router     Router
+	status     func() status.Status
 }
 
 func NewEngine() *Engine {
@@ -39,6 +41,24 @@ func (e *Engine) SetRouter(r Router) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.router = r
+}
+
+// SetStatusSource sets what Status reports.
+func (e *Engine) SetStatusSource(fn func() status.Status) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.status = fn
+}
+
+// Status describes the tunnel DNS upstream, false when nothing is known.
+func (e *Engine) Status() (status.Status, bool) {
+	e.mu.RLock()
+	fn := e.status
+	e.mu.RUnlock()
+	if fn == nil {
+		return status.Status{}, false
+	}
+	return fn(), true
 }
 
 func (e *Engine) SetLocalNetworkHandle(handle int64) {
@@ -69,6 +89,7 @@ func (e *Engine) Close() error {
 	router := e.router
 	e.transports = nil
 	e.router = nil
+	e.status = nil
 	e.mu.Unlock()
 
 	var firstErr error

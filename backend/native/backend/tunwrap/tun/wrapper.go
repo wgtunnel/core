@@ -12,6 +12,7 @@ import (
 
 	awgtun "github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	"github.com/miekg/dns"
+	"github.com/wgtunnel/backend/dns/status"
 	"github.com/wgtunnel/backend/dns/transport/local"
 	"github.com/wgtunnel/backend/log"
 	tunDns "github.com/wgtunnel/backend/tunwrap/dns"
@@ -131,6 +132,17 @@ func (f *WrapperTUN) Close() error {
 		return real.Close()
 	}
 	return nil
+}
+
+// DNSStatus reports what the DNS engine is using, for status.Register.
+func (f *WrapperTUN) DNSStatus() (status.Status, bool) {
+	f.mu.Lock()
+	engine := f.dns
+	f.mu.Unlock()
+	if engine == nil {
+		return status.Status{}, false
+	}
+	return engine.Status()
 }
 
 func (f *WrapperTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {

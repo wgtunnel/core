@@ -18,6 +18,7 @@ import (
 	wireproxyawg "github.com/artem-russkikh/wireproxy-awg"
 	"github.com/wgtunnel/backend/bootstrap/bypass"
 	"github.com/wgtunnel/backend/constants"
+	dnsstatus "github.com/wgtunnel/backend/dns/status"
 	"github.com/wgtunnel/backend/dns/transport"
 	hand "github.com/wgtunnel/backend/handle"
 	"github.com/wgtunnel/backend/hop"
@@ -168,6 +169,7 @@ func startVpnDevice(
 	tunnelMu.Lock()
 	tunnelHandles[tunHandle] = TunnelHandle{device: tunDevice, uapi: uapi}
 	tunnelMu.Unlock()
+	dnsstatus.Register(tunHandle, wrapped)
 	hop.Attach(tunHandle, outer)
 	outerAttached = true
 	return 0
@@ -218,6 +220,7 @@ func stopVpn(handle int32) {
 	}
 	delete(tunnelHandles, handle)
 	tunnelMu.Unlock()
+	dnsstatus.Unregister(handle)
 
 	if tunHandle.uapi != nil {
 		tunHandle.uapi.Close()

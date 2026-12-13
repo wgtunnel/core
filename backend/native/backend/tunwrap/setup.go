@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/wgtunnel/backend/dns/status"
 	"github.com/wgtunnel/backend/dns/transport"
 	"github.com/wgtunnel/backend/dns/transport/ddr"
 	"github.com/wgtunnel/backend/dns/transport/doh"
@@ -45,24 +46,36 @@ func Setup(cfg *dns.TunnelDNSConfig, local transport.Transport, dial, resolverDi
 	if err != nil {
 		return nil, err
 	}
+	// track registers the tunnel transport with its status kept. The upstream
+	// address is filled in from the connections the transport opens.
+	track := func(t transport.Transport, up status.Upstream) *status.Tracked {
+		tracked := status.Track(cfg.DefaultTransport, t, up)
+		eng.RegisterTransport(cfg.DefaultTransport, tracked)
+		eng.SetStatusSource(tracked.Status)
+		return tracked
+	}
 	switch cfg.DefaultTransport {
 	case "doh":
 		t := doh.New(cfg.Upstream, cfg.ServerName)
-		t.DialContext = upstreamDial
-		eng.RegisterTransport("doh", t)
+		t.DialContext = track(t, status.Upstream{Protocol: "doh", Server: cfg.ServerName, Security: status.Authenticated}).RecordDial(upstreamDial)
 	case "dot":
 		t := dot.New(cfg.Upstream, cfg.ServerName)
-		t.DialContext = upstreamDial
-		eng.RegisterTransport("dot", t)
+		t.DialContext = track(t, status.Upstream{Protocol: "dot", Server: cfg.ServerName, Security: status.Authenticated}).RecordDial(upstreamDial)
 	case "plain":
 		t := plain.New(cfg.Upstream, "udp")
 		t.UDPSize = plain.EDNSSizeForMTU(pathMTU)
-		t.DialContext = dial
-		eng.RegisterTransport("plain", t)
+		t.DialContext = track(t, status.Upstream{Protocol: "plain", Security: status.Unencrypted}).RecordDial(dial)
 	case "ddr":
-		eng.RegisterTransport("ddr", ddrTransport(cfg, dial, resolverDial, pathMTU))
+		track(ddrTransport(cfg, dial, resolverDial, pathMTU), status.Upstream{})
 	case "local":
 		// only "local"
+		eng.SetStatusSource(func() status.Status {
+			return status.Status{
+				Mode:     "local",
+				Upstream: status.Upstream{Protocol: "system", Security: status.Unencrypted},
+				Healthy:  true,
+			}
+		})
 	}
 
 	// final transport and optional suffix rules.

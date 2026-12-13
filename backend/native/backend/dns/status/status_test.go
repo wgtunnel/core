@@ -1,0 +1,105 @@
+package status
+
+import (
+	"context"
+	"errors"
+	"net"
+	"strings"
+	"testing"
+
+	"github.com/miekg/dns"
+)
+
+type fake struct {
+	err error
+	up  *Upstream
+}
+
+func (f *fake) Exchange(context.Context, *dns.Msg) (*dns.Msg, error) { return new(dns.Msg), f.err }
+func (f *fake) Close() error                                         { return nil }
+
+type describing struct{ fake }
+
+func (d *describing) Upstream() Upstream { return *d.up }
+
+func TestHealthFollowsConsecutiveFailures(t *testing.T) {
+	f := &fake{}
+	tr := Track("doh", f, Upstream{Protocol: "doh", Server: "dns.example", Security: Authenticated})
+	ctx := context.Background()
+
+	f.err = errors.New("timeout")
+	for range unhealthyAfter - 1 {
+		_, _ = tr.Exchange(ctx, new(dns.Msg))
+	}
+	if s := tr.Status(); !s.Healthy || s.LastError != "" {
+		t.Fatalf("unhealthy after %d failures: %+v", unhealthyAfter-1, s)
+	}
+	_, _ = tr.Exchange(ctx, new(dns.Msg))
+	s := tr.Status()
+	if s.Healthy || s.LastError != "timeout" || s.Failures != unhealthyAfter || s.Queries != unhealthyAfter {
+		t.Fatalf("status after %d failures: %+v", unhealthyAfter, s)
+	}
+
+	f.err = nil
+	_, _ = tr.Exchange(ctx, new(dns.Msg))
+	if s := tr.Status(); !s.Healthy || s.LastError != "" {
+		t.Fatalf("still unhealthy after a good answer: %+v", s)
+	}
+
+	f.err = context.Canceled
+	before := tr.Status().Queries
+	_, _ = tr.Exchange(ctx, new(dns.Msg))
+	if tr.Status().Queries != before {
+		t.Error("a cancelled query was counted")
+	}
+}
+
+func TestDescriberAndDialedAddress(t *testing.T) {
+	up := &Upstream{Protocol: "doh", Server: "dns.example", Security: Opportunistic, Discovery: "opportunistic"}
+	tr := Track("ddr", &describing{fake{up: up}}, Upstream{})
+	if s := tr.Status(); s.Mode != "ddr" || s.Protocol != "doh" || s.Discovery != "opportunistic" {
+		t.Fatalf("describer not used: %+v", s)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	dial := tr.RecordDial((&net.Dialer{}).DialContext)
+	c, err := dial(context.Background(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	if got := tr.Status().Address; got != ln.Addr().String() {
+		t.Errorf("address = %q, want the dialed %s", got, ln.Addr())
+	}
+
+	up.Address = "10.0.0.1:443"
+	if got := tr.Status().Address; got != "10.0.0.1:443" {
+		t.Errorf("address = %q, the transport's own must win", got)
+	}
+}
+
+type source struct{ ok bool }
+
+func (s source) DNSStatus() (Status, bool) { return Status{Mode: "plain", Healthy: true}, s.ok }
+
+func TestRegistry(t *testing.T) {
+	Register(7, source{ok: true})
+	Register(8, "not a source")
+	Register(9, source{ok: false})
+	defer Unregister(9)
+
+	if got := JSON(7); !strings.Contains(got, `"mode":"plain"`) || !strings.Contains(got, `"healthy":true`) {
+		t.Errorf("JSON(7) = %s", got)
+	}
+	if JSON(8) != "" || JSON(9) != "" {
+		t.Error("status reported for a tunnel without one")
+	}
+	Unregister(7)
+	if JSON(7) != "" {
+		t.Error("status still reported after Unregister")
+	}
+}
