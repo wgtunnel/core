@@ -22,9 +22,11 @@
 # Interfaces invoked from native
 -keep interface com.wgtunnel.backend.TunnelStatusCallback {
     void onStatus(int, int);
+    void onDnsStatus(int, java.lang.String);
 }
 -keep class * implements com.wgtunnel.backend.TunnelStatusCallback {
     void onStatus(int, int);
+    void onDnsStatus(int, java.lang.String);
 }
 -keep interface com.wgtunnel.backend.SocketProtector {
     int bypass(int);

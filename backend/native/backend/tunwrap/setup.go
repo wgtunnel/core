@@ -51,7 +51,7 @@ func Setup(cfg *dns.TunnelDNSConfig, local transport.Transport, dial, resolverDi
 	track := func(t transport.Transport, up status.Upstream) *status.Tracked {
 		tracked := status.Track(cfg.DefaultTransport, t, up)
 		eng.RegisterTransport(cfg.DefaultTransport, tracked)
-		eng.SetStatusSource(tracked.Status)
+		eng.SetStatusSource(tracked.Status, tracked.SetListener)
 		return tracked
 	}
 	switch cfg.DefaultTransport {
@@ -66,7 +66,8 @@ func Setup(cfg *dns.TunnelDNSConfig, local transport.Transport, dial, resolverDi
 		t.UDPSize = plain.EDNSSizeForMTU(pathMTU)
 		t.DialContext = track(t, status.Upstream{Protocol: "plain", Security: status.Unencrypted}).RecordDial(dial)
 	case "ddr":
-		track(ddrTransport(cfg, dial, resolverDial, pathMTU), status.Upstream{})
+		t := ddrTransport(cfg, dial, resolverDial, pathMTU)
+		t.OnChange = track(t, status.Upstream{}).Changed
 	case "local":
 		// only "local"
 		eng.SetStatusSource(func() status.Status {
@@ -75,7 +76,7 @@ func Setup(cfg *dns.TunnelDNSConfig, local transport.Transport, dial, resolverDi
 				Upstream: status.Upstream{Protocol: "system", Security: status.Unencrypted},
 				Healthy:  true,
 			}
-		})
+		}, nil)
 	}
 
 	// final transport and optional suffix rules.

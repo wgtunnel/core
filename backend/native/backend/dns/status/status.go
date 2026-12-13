@@ -71,6 +71,24 @@ type Tracked struct {
 	streak   atomic.Uint32
 	lastErr  atomic.Pointer[string]
 	dialed   atomic.Pointer[string]
+	listener atomic.Pointer[func()]
+}
+
+// SetListener sets what Changed calls.
+func (t *Tracked) SetListener(fn func()) {
+	if fn == nil {
+		t.listener.Store(nil)
+		return
+	}
+	t.listener.Store(&fn)
+}
+
+// Changed tells the listener the status is different: a new upstream, or
+// queries started or stopped failing. Query counts alone do not count.
+func (t *Tracked) Changed() {
+	if fn := t.listener.Load(); fn != nil {
+		(*fn)()
+	}
 }
 
 // Track wraps t. up describes the upstream unless t is a Describer.
@@ -87,12 +105,16 @@ func (t *Tracked) Exchange(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) 
 	t.queries.Add(1)
 	if err != nil {
 		t.failures.Add(1)
-		t.streak.Add(1)
 		s := err.Error()
 		t.lastErr.Store(&s)
+		if t.streak.Add(1) == unhealthyAfter {
+			t.Changed()
+		}
 		return resp, err
 	}
-	t.streak.Store(0)
+	if t.streak.Swap(0) >= unhealthyAfter {
+		t.Changed()
+	}
 	return resp, nil
 }
 
@@ -137,18 +159,32 @@ func (t *Tracked) Status() Status {
 	return s
 }
 
-// Source reports the DNS status of one tunnel.
+// Source reports the DNS status of one tunnel, and calls the listener when
+// it changes.
 type Source interface {
 	DNSStatus() (Status, bool)
+	SetDNSStatusListener(fn func())
 }
 
 var (
 	mu      sync.Mutex
 	sources = make(map[int32]Source)
+	// notify delivers a changed status to the app, see SetNotifier.
+	notify atomic.Pointer[func(handle int32, json string)]
 )
 
-// Register makes the status of a running tunnel available by its handle.
-// dev is the tunnel's device, anything that is not a Source is ignored.
+// SetNotifier sets where changed statuses are sent.
+func SetNotifier(fn func(handle int32, json string)) {
+	if fn == nil {
+		notify.Store(nil)
+		return
+	}
+	notify.Store(&fn)
+}
+
+// Register makes the status of a running tunnel available by its handle,
+// and sends it on every change. dev is the tunnel's device, anything that is
+// not a Source is ignored.
 func Register(handle int32, dev any) {
 	src, ok := dev.(Source)
 	if !ok {
@@ -157,12 +193,28 @@ func Register(handle int32, dev any) {
 	mu.Lock()
 	sources[handle] = src
 	mu.Unlock()
+	src.SetDNSStatusListener(func() {
+		// Off the DNS path, and out of whatever lock the change was made in.
+		go func() {
+			fn := notify.Load()
+			if fn == nil {
+				return
+			}
+			if s := JSON(handle); s != "" {
+				(*fn)(handle, s)
+			}
+		}()
+	})
 }
 
 func Unregister(handle int32) {
 	mu.Lock()
+	src := sources[handle]
 	delete(sources, handle)
 	mu.Unlock()
+	if src != nil {
+		src.SetDNSStatusListener(nil)
+	}
 }
 
 // JSON returns the status of the tunnel, or "" when it has no DNS engine.

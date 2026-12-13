@@ -150,6 +150,14 @@ class TunnelBackend(
         ackStatus(handle, code)
     }
 
+    // Pushed by native when the DNS server in use or its health changes, so the status does not
+    // wait for the next statistics poll.
+    override fun onDnsStatus(handle: Int, json: String) {
+        val tunnelId = byHandle[handle] ?: return
+        val dnsStatus = TunnelDnsStatus.parse(json) ?: return
+        updateActiveTunnel(tunnelId) { it.copy(dnsStatus = dnsStatus) }
+    }
+
     private fun applyTransportState(tunnelId: Int, state: Tunnel.State) {
         val current = _status.value.activeTunnels[tunnelId]?.transportState
         if (current != state) {

@@ -84,6 +84,8 @@ type Transport struct {
 	// ServerName, when set, is the only designated resolver accepted. Its
 	// certificate must be valid for that name, and there is no plain fallback.
 	ServerName string
+	// OnChange, when set, is called after the server in use changes.
+	OnChange func()
 
 	mu       sync.Mutex
 	cur      *selection
@@ -113,6 +115,8 @@ type selection struct {
 	offered []Designation
 	// answered is false when no plain resolver could be asked.
 	answered bool
+	// onMove is called after a failover moved cur.
+	onMove func()
 }
 
 func (s *selection) current() *candidate {
@@ -136,6 +140,9 @@ func (s *selection) exchange(ctx context.Context, msg *dns.Msg) (*dns.Msg, error
 		if err == nil {
 			if i != start && s.cur.CompareAndSwap(int32(start), int32(i)) {
 				log.Debug(tag, "%s failed, moved to %s", s.ups[start].d, s.ups[i].d)
+				if s.onMove != nil {
+					s.onMove()
+				}
 			}
 			return resp, nil
 		}
@@ -236,6 +243,7 @@ func (t *Transport) publish(next *selection) {
 		return
 	}
 	prev := t.cur
+	next.onMove = t.changed
 	t.cur = next
 	t.failures = 0
 	if t.ready != nil {
@@ -245,6 +253,13 @@ func (t *Transport) publish(next *selection) {
 	t.mu.Unlock()
 	if prev != nil {
 		closeAll(prev.ups, next.ups)
+	}
+	t.changed()
+}
+
+func (t *Transport) changed() {
+	if t.OnChange != nil {
+		t.OnChange()
 	}
 }
 

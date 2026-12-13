@@ -134,6 +134,16 @@ func (f *WrapperTUN) Close() error {
 	return nil
 }
 
+// SetDNSStatusListener sets what is called when DNSStatus changes.
+func (f *WrapperTUN) SetDNSStatusListener(fn func()) {
+	f.mu.Lock()
+	engine := f.dns
+	f.mu.Unlock()
+	if engine != nil {
+		engine.SetStatusListener(fn)
+	}
+}
+
 // DNSStatus reports what the DNS engine is using, for status.Register.
 func (f *WrapperTUN) DNSStatus() (status.Status, bool) {
 	f.mu.Lock()

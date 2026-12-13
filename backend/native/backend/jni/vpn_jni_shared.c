@@ -18,6 +18,7 @@ extern char *getTunnelDnsStatus(int32_t handle);
 static JavaVM *g_vm;
 static jobject g_status_cb;
 static jmethodID g_status_mid;
+static jmethodID g_dns_status_mid;
 
 static JavaVM *g_vm;
 static jclass g_dnsResolverClass;   // needed for underlay lookup
@@ -147,6 +148,32 @@ notifyStatus(int32_t handle, int32_t code)
     release_env(attached);
 }
 
+/* Sends a changed DNS status (TunnelDnsStatus JSON) for the tunnel handle. */
+void
+notifyDnsStatus(int32_t handle, char *json)
+{
+    int attached = 0;
+    JNIEnv *env;
+    jstring s;
+
+    if (g_status_cb == NULL || g_dns_status_mid == NULL) {
+        return;
+    }
+    env = get_env(&attached);
+    if (env == NULL) {
+        return;
+    }
+    s = (*env)->NewStringUTF(env, json);
+    if (s != NULL) {
+        (*env)->CallVoidMethod(env, g_status_cb, g_dns_status_mid, (jint)handle, s);
+        (*env)->DeleteLocalRef(env, s);
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
+    release_env(attached);
+}
+
 JNIEXPORT void JNICALL
 Java_com_wgtunnel_backend_TunnelBackend_setStatusCallback(
         JNIEnv *env, jclass c, jobject cb)
@@ -158,6 +185,7 @@ Java_com_wgtunnel_backend_TunnelBackend_setStatusCallback(
         (*env)->DeleteGlobalRef(env, g_status_cb);
         g_status_cb = NULL;
         g_status_mid = NULL;
+        g_dns_status_mid = NULL;
     }
     if (cb == NULL) {
         return;
@@ -168,6 +196,10 @@ Java_com_wgtunnel_backend_TunnelBackend_setStatusCallback(
     }
     cls = (*env)->GetObjectClass(env, cb);
     g_status_mid = (*env)->GetMethodID(env, cls, "onStatus", "(II)V");
+    g_dns_status_mid = (*env)->GetMethodID(env, cls, "onDnsStatus", "(ILjava/lang/String;)V");
+    if (g_dns_status_mid == NULL && (*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+    }
     (*env)->DeleteLocalRef(env, cls);
     if (g_status_mid == NULL) {
         (*env)->DeleteGlobalRef(env, g_status_cb);

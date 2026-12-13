@@ -16,6 +16,7 @@ type Engine struct {
 	transports map[string]transport.Transport
 	router     Router
 	status     func() status.Status
+	listen     func(func())
 }
 
 func NewEngine() *Engine {
@@ -43,11 +44,23 @@ func (e *Engine) SetRouter(r Router) {
 	e.router = r
 }
 
-// SetStatusSource sets what Status reports.
-func (e *Engine) SetStatusSource(fn func() status.Status) {
+// SetStatusSource sets what Status reports, and listen, when not nil, how
+// to be told it changed.
+func (e *Engine) SetStatusSource(fn func() status.Status, listen func(func())) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.status = fn
+	e.listen = listen
+}
+
+// SetStatusListener sets what is called when Status changes.
+func (e *Engine) SetStatusListener(fn func()) {
+	e.mu.RLock()
+	listen := e.listen
+	e.mu.RUnlock()
+	if listen != nil {
+		listen(fn)
+	}
 }
 
 // Status describes the tunnel DNS upstream, false when nothing is known.

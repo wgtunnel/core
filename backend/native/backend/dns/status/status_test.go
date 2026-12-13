@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -84,7 +85,64 @@ func TestDescriberAndDialedAddress(t *testing.T) {
 
 type source struct{ ok bool }
 
-func (s source) DNSStatus() (Status, bool) { return Status{Mode: "plain", Healthy: true}, s.ok }
+func (s source) DNSStatus() (Status, bool)   { return Status{Mode: "plain", Healthy: true}, s.ok }
+func (s source) SetDNSStatusListener(func()) {}
+
+func TestChangedOnlyOnHealthFlip(t *testing.T) {
+	f := &fake{}
+	tr := Track("doh", f, Upstream{})
+	calls := 0
+	tr.SetListener(func() { calls++ })
+	ctx := context.Background()
+	for range 5 {
+		_, _ = tr.Exchange(ctx, new(dns.Msg))
+	}
+	f.err = errors.New("timeout")
+	for range unhealthyAfter + 2 {
+		_, _ = tr.Exchange(ctx, new(dns.Msg))
+	}
+	if calls != 1 {
+		t.Fatalf("listener called %d times going unhealthy, want 1", calls)
+	}
+	f.err = nil
+	_, _ = tr.Exchange(ctx, new(dns.Msg))
+	_, _ = tr.Exchange(ctx, new(dns.Msg))
+	if calls != 2 {
+		t.Fatalf("listener called %d times in all, want 2", calls)
+	}
+}
+
+type listening struct {
+	source
+	fn func()
+}
+
+func (l *listening) SetDNSStatusListener(fn func()) { l.fn = fn }
+
+func TestRegisterSendsChanges(t *testing.T) {
+	got := make(chan string, 1)
+	SetNotifier(func(h int32, s string) {
+		if h == 11 {
+			got <- s
+		}
+	})
+	defer SetNotifier(nil)
+	l := &listening{source: source{ok: true}}
+	Register(11, l)
+	l.fn()
+	select {
+	case s := <-got:
+		if !strings.Contains(s, `"mode":"plain"`) {
+			t.Errorf("sent %s", s)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("change not sent")
+	}
+	Unregister(11)
+	if l.fn != nil {
+		t.Error("listener kept after Unregister")
+	}
+}
 
 func TestRegistry(t *testing.T) {
 	Register(7, source{ok: true})
