@@ -13,4 +13,11 @@ sealed class BackendException : Exception() {
     class ListenPortUnavailable(override val message: String, val port: Int) : BackendException()
 
     class ConfigMissingDNS(override val message: String) : BackendException()
+
+    /**
+     * When multihop would leave no app in the VPN. The entry excludes every app that the exit
+     * includes.
+     */
+    class MultihopNoAppsLeft(override val message: String, val apps: List<String>) :
+        BackendException()
 }

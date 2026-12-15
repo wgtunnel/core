@@ -39,6 +39,7 @@ import com.wgtunnel.backend.util.withEndpointsFrom
 import com.wgtunnel.backend.util.withResolvedEndpoints
 import com.wgtunnel.parser.ActiveConfig
 import com.wgtunnel.parser.Config
+import com.wgtunnel.parser.MultihopApps
 import com.wgtunnel.parser.MultihopMtu
 import com.wgtunnel.parser.PeerSection
 import java.util.concurrent.ConcurrentHashMap
@@ -203,11 +204,12 @@ class TunnelBackend(
                     linkMtu = underlayLinkMtu(),
                 )
             mtuAdjustments.forEach { log.i { "Tunnel ${tunnel.id}: $it" } }
+            val appConfig = multihopAppConfig(tunnel, mode, balancedConfig, outerConfig)
             val followsNetworkMtu =
                 mode is BackendMode.Vpn &&
                     outerConfig == null &&
                     mode.config.`interface`.mtu?.takeIf { it > 0 } == null
-            val mode = mode.withConfig(balancedConfig)
+            val mode = mode.withConfig(appConfig)
 
             addOrReplaceActiveTunnel(
                 tunnel.id,
@@ -242,6 +244,32 @@ class TunnelBackend(
             }
         }
             .onFailure { cleanup(tunnel.id) }
+    }
+
+    /**
+     * In Android VPN mode, the exit's app lists merged with the entry's. Desktop ignores app lists.
+     */
+    private fun multihopAppConfig(
+        tunnel: Tunnel,
+        mode: BackendMode,
+        exit: Config,
+        entry: Config?,
+    ): Config {
+        if (entry == null || mode !is BackendMode.Vpn || !runtimeManager.vpnUsesOsTunFd) return exit
+        return when (val result = MultihopApps.merge(exit, entry)) {
+            is MultihopApps.Result.Merged -> {
+                if (result.exit != exit) {
+                    log.i { "Tunnel ${tunnel.id}: applying the multihop entry's excluded apps" }
+                }
+                result.exit
+            }
+            is MultihopApps.Result.NoAppsLeft ->
+                throw BackendException.MultihopNoAppsLeft(
+                    "The multihop entry tunnel excludes every app this tunnel includes, so no " +
+                        "app could use the VPN",
+                    result.included,
+                )
+        }
     }
 
     private suspend fun startEngineAndRegister(
