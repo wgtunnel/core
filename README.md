@@ -54,6 +54,10 @@ From the repo root:
 ./gradlew build
 ```
 
+This builds the desktop native library for your platform only. On Linux x64, set `ALL_PLATFORMS=1`
+to also cross-compile the Linux arm64 and Windows libraries, as CI does. That needs
+`aarch64-linux-gnu-gcc` and MinGW-w64 (`x86_64-w64-mingw32-gcc`).
+
 Format Kotlin:
 
 ```bash

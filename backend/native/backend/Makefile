@@ -62,14 +62,11 @@ else ifeq ($(OS),Windows_NT)
 PLATFORMS := windows-amd64
 else ifneq ($(filter aarch64 arm64,$(HOST_ARCH)),)
 PLATFORMS := linux-arm64
+else ifeq ($(ALL_PLATFORMS),1)
+# CI publishes the Linux and Windows libraries from this host, so it cross-compiles them.
+PLATFORMS := linux-amd64 linux-arm64 windows-amd64
 else
-PLATFORMS := linux-amd64 windows-amd64
-# arm64 is cross-compiled when a cross gcc is available. STRICT_NATIVES=1 (CI) makes it required.
-ifneq ($(shell command -v $(LINUX_ARM64_CC) 2>/dev/null),)
-PLATFORMS += linux-arm64
-else ifeq ($(STRICT_NATIVES),1)
-$(error $(LINUX_ARM64_CC) not found, needed for linux-arm64)
-endif
+PLATFORMS := linux-amd64
 endif
 
 .PHONY: default desktop android build_all copy_to_resources clean
