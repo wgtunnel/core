@@ -12,10 +12,12 @@ import (
 
 	awgtun "github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	"github.com/miekg/dns"
+	"github.com/wgtunnel/backend/dns/status"
 	"github.com/wgtunnel/backend/dns/transport"
 	"github.com/wgtunnel/backend/dns/transport/local"
 	"github.com/wgtunnel/backend/log"
 	tunDns "github.com/wgtunnel/backend/tunwrap/dns"
+	"github.com/wgtunnel/backend/tunwrap/ownflows"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -48,6 +50,7 @@ type WrapperTUN struct {
 	suffixes         []string
 	passthroughDNS   map[netip.Addr]struct{}
 	passthroughDoT   map[netip.Addr]struct{}
+	ownFlows         *ownflows.Flows
 
 	dnsSem chan struct{}
 
@@ -68,6 +71,7 @@ func NewWrapperTUN(
 	suffixes []string,
 	passthrough []netip.Addr,
 	passthroughDoT []netip.Addr,
+	ownFlows *ownflows.Flows,
 ) (*WrapperTUN, error) {
 	if dnsEngine == nil {
 		return nil, fmt.Errorf("filtering tun: dns engine is nil")
@@ -93,6 +97,7 @@ func NewWrapperTUN(
 		suffixes:         sfx,
 		passthroughDNS:   addrSet(passthrough),
 		passthroughDoT:   addrSet(passthroughDoT),
+		ownFlows:         ownFlows,
 		dnsSem:           make(chan struct{}, maxInFlightDNS),
 		cache:            make(map[string]cacheEntry),
 	}, nil
@@ -126,6 +131,27 @@ func (f *WrapperTUN) Close() error {
 		return real.Close()
 	}
 	return nil
+}
+
+// SetDNSStatusListener sets what is called when DNSStatus changes.
+func (f *WrapperTUN) SetDNSStatusListener(fn func()) {
+	f.mu.Lock()
+	engine := f.dns
+	f.mu.Unlock()
+	if engine != nil {
+		engine.SetStatusListener(fn)
+	}
+}
+
+// DNSStatus reports what the DNS engine is using, for status.Register.
+func (f *WrapperTUN) DNSStatus() (status.Status, bool) {
+	f.mu.Lock()
+	engine := f.dns
+	f.mu.Unlock()
+	if engine == nil {
+		return status.Status{}, false
+	}
+	return engine.Status()
 }
 
 func (f *WrapperTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
@@ -170,6 +196,8 @@ func (f *WrapperTUN) handleDNSIfNeeded(packet []byte) bool {
 			return false
 		}
 		_, ours := f.passthroughDoT[p.DstIP]
+		// A DoT upstream given by name, resolved inside the tunnel
+		ours = ours || f.ownFlows.Owns(p.Protocol, p.SrcPort, netip.AddrPortFrom(p.DstIP, p.DstPort))
 		return !ours
 	}
 
@@ -177,6 +205,9 @@ func (f *WrapperTUN) handleDNSIfNeeded(packet []byte) bool {
 	// apply foreign policy by destination
 	if p.Protocol == 6 && p.DstPort == 53 {
 		if _, ok := f.passthroughDNS[p.DstIP]; ok {
+			return false
+		}
+		if f.ownFlows.Owns(p.Protocol, p.SrcPort, netip.AddrPortFrom(p.DstIP, p.DstPort)) {
 			return false
 		}
 		toFake := isDNSQueryToFake(p, f.fakeDNSv4, f.fakeDNSv6)
@@ -198,6 +229,9 @@ func (f *WrapperTUN) handleDNSIfNeeded(packet []byte) bool {
 	}
 
 	if _, ok := f.passthroughDNS[p.DstIP]; ok {
+		return false
+	}
+	if f.ownFlows.Owns(p.Protocol, p.SrcPort, netip.AddrPortFrom(p.DstIP, p.DstPort)) {
 		return false
 	}
 

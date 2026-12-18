@@ -66,6 +66,8 @@ type Transport struct {
 	Dialer      *net.Dialer
 	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
 	RootCAs     *x509.CertPool // nil = system roots
+	// TLSConfig replaces the default TLS settings when set.
+	TLSConfig *tls.Config
 
 	initOnce sync.Once
 	client   *dns.Client
@@ -392,6 +394,13 @@ func isAlive(conn *dns.Conn) bool {
 }
 
 func (t *Transport) tlsConfig() *tls.Config {
+	if t.TLSConfig != nil {
+		c := t.TLSConfig.Clone()
+		if c.ClientSessionCache == nil {
+			c.ClientSessionCache = t.sessions
+		}
+		return c
+	}
 	return &tls.Config{
 		ServerName:         t.ServerName,
 		MinVersion:         tls.VersionTLS12,

@@ -18,6 +18,7 @@ import com.wgtunnel.backend.model.dns.BootstrapResolution
 import com.wgtunnel.backend.model.dns.DnsBoostrapMode
 import com.wgtunnel.backend.model.dns.ResolvedHost
 import com.wgtunnel.backend.model.dns.TunnelDnsConfig
+import com.wgtunnel.backend.model.dns.TunnelDnsStatus
 import com.wgtunnel.backend.service.RuntimeManager
 import com.wgtunnel.backend.shell.ShellExecutor
 import com.wgtunnel.backend.state.ActiveTunnel
@@ -169,6 +170,14 @@ class TunnelBackend(
 
         log.w { "onStatus: unmapped handle=$handle code=$code state=$state, acking" }
         ackStatus(handle, code)
+    }
+
+    // Pushed by native when the DNS server in use or its health changes, so the status does not
+    // wait for the next statistics poll.
+    override fun onDnsStatus(handle: Int, json: String) {
+        val tunnelId = byHandle[handle] ?: return
+        val dnsStatus = TunnelDnsStatus.parse(json) ?: return
+        updateActiveTunnel(tunnelId) { it.copy(dnsStatus = dnsStatus) }
     }
 
     private fun applyTransportState(tunnelId: Int, state: Tunnel.State) {
@@ -1159,11 +1168,16 @@ class TunnelBackend(
                                     config: ActiveConfig?,
                                     outer: ActiveConfig?,
                                 ) {
+                                    val dnsStatus =
+                                        byTunnelId[tunnel.id]?.let {
+                                            TunnelDnsStatus.parse(getDnsStatus(it))
+                                        }
                                     updateActiveTunnel(tunnel.id) {
                                         it.copy(
                                             activeConfig = config,
                                             outerActiveConfig = outer,
                                             lastStatsAtMs = System.currentTimeMillis(),
+                                            dnsStatus = dnsStatus,
                                         )
                                     }
                                 }
@@ -1222,6 +1236,9 @@ class TunnelBackend(
 
     // Tells native that Kotlin applied status for the tunnel handle
     external fun ackStatus(handle: Int, code: Int)
+
+    // JSON of the tunnel's DNS status (TunnelDnsStatus), null without a DNS engine
+    external fun getDnsStatus(handle: Int): String?
 
     // Reserve a free native tunnel handle before start so status can be mapped first.
     external fun allocateTunnelHandle(): Int

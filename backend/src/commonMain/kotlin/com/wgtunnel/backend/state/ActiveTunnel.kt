@@ -4,6 +4,7 @@ import com.wgtunnel.backend.Tunnel
 import com.wgtunnel.backend.model.BackendMode
 import com.wgtunnel.backend.model.dns.BootstrapResolution
 import com.wgtunnel.backend.model.dns.TunnelDnsConfig
+import com.wgtunnel.backend.model.dns.TunnelDnsStatus
 import com.wgtunnel.parser.ActiveConfig
 import com.wgtunnel.parser.Config
 
@@ -22,6 +23,8 @@ data class ActiveTunnel(
     val lastRecoveryAttemptMs: Long = 0L,
     val lastStatsAtMs: Long = 0L,
     val tunnelDnsConfig: TunnelDnsConfig? = null,
+    // Refreshed with the statistics, null when the tunnel has no DNS engine
+    val dnsStatus: TunnelDnsStatus? = null,
     val lastBootstrapResolution: BootstrapResolution? = null,
     val outerConfig: Config? = null,
     /** A single-hop VPN tunnel without an MTU, whose MTU follows the network's. */
