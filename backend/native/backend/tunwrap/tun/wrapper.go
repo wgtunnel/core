@@ -164,13 +164,16 @@ func (f *WrapperTUN) handleDNSIfNeeded(packet []byte) bool {
 
 	policy := normalizeForeignDNSPolicy(f.foreignDNSPolicy)
 
-	// DoT (TCP) and DoQ (UDP) can't be redirected, Block drops them except our own DoT upstream
+	// DoT (TCP) and DoQ (UDP) can't be redirected, Block rejects them except our own DoT upstream
 	if p.DstPort == dotPort && (p.Protocol == 6 || p.Protocol == 17) {
 		if policy != "drop" {
 			return false
 		}
-		_, ours := f.passthroughDoT[p.DstIP]
-		return !ours
+		if _, ours := f.passthroughDoT[p.DstIP]; ours {
+			return false
+		}
+		f.reject(p)
+		return true
 	}
 
 	// TCP/53 Prefer not blocking suffix-matched names, otherwise
@@ -498,24 +501,43 @@ func (f *WrapperTUN) writeDNSResponse(orig *parsedPacket, resp *dns.Msg, name st
 		return
 	}
 
+	if err := f.writeToApp(outPacket); err != nil {
+		log.Error(tag, "dns: write %s len=%d mtu=%d: %v", name, len(outPacket), mtu, err)
+	}
+}
+
+// reject answers a blocked DoT or DoQ packet, so the app falls back to plain DNS right away
+// instead of waiting out its connect timeout.
+func (f *WrapperTUN) reject(p *parsedPacket) {
+	out, err := buildReject(p)
+	if err != nil {
+		log.Debug(tag, "dns: reject %s:%d: %v", p.DstIP, p.DstPort, err)
+		return
+	}
+	if out == nil {
+		return
+	}
+	if err := f.writeToApp(out); err != nil {
+		log.Debug(tag, "dns: reject write: %v", err)
+	}
+}
+
+// writeToApp writes a packet back toward the app that sent the original.
+func (f *WrapperTUN) writeToApp(packet []byte) error {
 	// realTUN implementations that negotiate kernel offload require callers to reserve header
 	// space before the packet and pass a non-zero offset. Writing at offset 0 fails with "invalid offset"
 	// whenever offload is active. 16 bytes matches wireguard-go's ownMessageTransportOffsetContent.
 	const writeHeaderReserve = 16
-	buf := make([]byte, writeHeaderReserve+len(outPacket))
-	copy(buf[writeHeaderReserve:], outPacket)
+	buf := make([]byte, writeHeaderReserve+len(packet))
+	copy(buf[writeHeaderReserve:], packet)
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
-		return
+		return nil
 	}
-	if _, err := f.realTUN.Write([][]byte{buf}, writeHeaderReserve); err != nil {
-		log.Error(tag, "dns: write %s len=%d mtu=%d: %v", name, len(outPacket), mtu, err)
-		return
-	}
-	// Disable logging for domain names for now
-	//log.Debug(tag, "dns: replied %s (%d bytes)", name, len(outPacket))
+	_, err := f.realTUN.Write([][]byte{buf}, writeHeaderReserve)
+	return err
 }
 
 func addrSet(addrs []netip.Addr) map[netip.Addr]struct{} {
