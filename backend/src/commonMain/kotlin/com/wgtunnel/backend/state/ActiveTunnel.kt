@@ -13,6 +13,10 @@ data class ActiveTunnel(
     val transportState: Tunnel.State = Tunnel.State.Down,
     val bootstrapState: BootstrapState = BootstrapState.None,
     val lastHealthChangeMs: Long = 0L,
+    // How many times a HandshakeFailure healed within QUICK_RECOVERY_MS: WireGuard heard nothing
+    // back for data it sent, yet the new handshake completed at once. Only goes up, so a flip too
+    // quick for a state flow to deliver is still counted.
+    val quickRecoveryCount: Long = 0L,
     val interfaceName: String? = null,
     val activeConfig: ActiveConfig? = null,
     /** A multihop entry device's live config and stats, polled with [activeConfig]. */
