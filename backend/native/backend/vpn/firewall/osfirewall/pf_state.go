@@ -5,6 +5,8 @@ package osfirewall
 import (
 	"net/netip"
 	"slices"
+
+	"github.com/wgtunnel/backend/vpn/firewall"
 )
 
 const (
@@ -33,7 +35,9 @@ type pfState struct {
 // pfKeep is what the kill switch anchor passes, in the terms a state carries.
 type pfKeep struct {
 	tun        string
-	listenPort uint16
+	proxyPorts []uint16
+	// inbound are local proxy ports open to the local network
+	inbound []firewall.InboundPort
 	// pass is the LAN bypass, matched on the remote side.
 	pass []netip.Prefix
 	// peers are the peer endpoints, open to UDP only and matched on the remote side.
@@ -66,7 +70,7 @@ func keepPFState(st pfState, k pfKeep) bool {
 		}
 	}
 	if st.proto == protoUDP {
-		if k.listenPort != 0 && st.localPort == k.listenPort {
+		if slices.Contains(k.proxyPorts, st.localPort) {
 			return true
 		}
 		for _, p := range k.peers {
@@ -79,6 +83,9 @@ func keepPFState(st pfState, k pfKeep) bool {
 			return true
 		}
 	}
+	if (st.proto == protoTCP || st.proto == protoUDP) && keepInbound(st, k.inbound) {
+		return true
+	}
 	if st.proto == protoICMPv6 && (st.remote.IsLinkLocalUnicast() || st.remote.IsMulticast()) {
 		// NDP
 		return true
@@ -90,6 +97,22 @@ func keepPFState(st pfState, k pfKeep) bool {
 	}
 	for _, p := range k.pass {
 		if p.Contains(st.remote) {
+			return true
+		}
+	}
+	return false
+}
+
+func keepInbound(st pfState, inbound []firewall.InboundPort) bool {
+	proto := "udp"
+	if st.proto == protoTCP {
+		proto = "tcp"
+	}
+	if !slices.Contains(inbound, firewall.InboundPort{Proto: proto, Port: st.localPort}) {
+		return false
+	}
+	for _, p := range firewall.LocalSources {
+		if p.Contains(st.remote.Unmap()) {
 			return true
 		}
 	}

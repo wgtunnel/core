@@ -203,7 +203,7 @@ func (r *windowsRouter) syncFirewallState(newC *router.Config, requiresKSv4, req
 	// If kill switch is active (independent or just enabled), always add tunnel bypasses
 	if r.fw.IsEnabled() {
 		log.Debug(tag, "FW enabled, adding tunnel bypass..")
-		if err := r.fw.BypassTunnel(r.rawLuid, newC.ListenPort); err != nil {
+		if err := r.fw.BypassTunnel(r.rawLuid); err != nil {
 			return fmt.Errorf("add firewall bypasses: %w", err)
 		}
 	}

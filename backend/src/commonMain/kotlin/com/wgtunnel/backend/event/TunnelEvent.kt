@@ -12,4 +12,7 @@ sealed interface TunnelEvent {
     data class NoRootShellAccess(val tunnelId: Int) : TunnelEvent
 
     data class SeamlessRecoveryAttempted(val tunnelId: Int) : TunnelEvent
+
+    /** A start failed after start() returned, as the engine starts once bootstrap completes. */
+    data class StartFailed(val tunnelId: Int, val error: Throwable) : TunnelEvent
 }

@@ -134,9 +134,6 @@ func (r *darwinRouter) Set(c *router.Config) error {
 	if newC.MTU > 0 && newC.MTU != prevC.MTU {
 		_ = r.ifconfig(r.iface, "mtu", fmt.Sprintf("%d", newC.MTU))
 	}
-	if newC.ListenPort != 0 && newC.ListenPort != prevC.ListenPort {
-		_ = r.fw.SetTunnelPort(newC.ListenPort)
-	}
 
 	if r.prevConfig == nil {
 		r.capturePhysicalDefaults()

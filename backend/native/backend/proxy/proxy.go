@@ -12,6 +12,7 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
 	wireproxyawg "github.com/artem-russkikh/wireproxy-awg"
+	"github.com/wgtunnel/backend/bind"
 	"github.com/wgtunnel/backend/constants"
 	handlepkg "github.com/wgtunnel/backend/handle"
 	"github.com/wgtunnel/backend/hop"
@@ -28,12 +29,14 @@ const tag = "ProxyBackend"
 var (
 	cancelFuncs          map[int32]context.CancelFunc
 	virtualTunnelHandles map[int32]*wireproxyawg.VirtualTun
+	proxyListeners       map[int32]*hop.ProxyListeners
 	tunnelMu             sync.RWMutex
 )
 
 func init() {
 	virtualTunnelHandles = make(map[int32]*wireproxyawg.VirtualTun)
 	cancelFuncs = make(map[int32]context.CancelFunc)
+	proxyListeners = make(map[int32]*hop.ProxyListeners)
 }
 
 // startProxy uses an already allocated handle so Kotlin can map status before start.
@@ -57,9 +60,6 @@ func startProxy(handle int32, ifName string, config string, uapiPath string, byp
 	if err != nil {
 		log.Error(tag, "outer hop: %v", err)
 		return -1
-	}
-	if outer != nil {
-		hop.PermitUnderlayPeers(outerConfig)
 	}
 	outerAttached := false
 	defer func() {
@@ -152,7 +152,13 @@ func startProxy(handle int32, ifName string, config string, uapiPath string, byp
 		role = util.RoleInner
 	}
 	util.RegisterDevice(tunDevice, role)
+	if outer != nil {
+		hop.PermitProxyPort(handle, outer.Dev)
+	} else {
+		hop.PermitProxyPort(handle, tunDevice)
+	}
 
+	listeners := hop.TrackProxyListeners(handle)
 	virtualTun := &wireproxyawg.VirtualTun{
 		Tnet:           tnet,
 		Dev:            tunDevice,
@@ -161,21 +167,45 @@ func startProxy(handle int32, ifName string, config string, uapiPath string, byp
 		Conf:           conf.Device,
 		PingRecord:     make(map[string]uint64),
 		PingRecordLock: new(sync.Mutex),
+		// Replies to proxy clients on the network must not go into the kill switch interface
+		UDPRelayControl: bind.RelayControl(bypass == 1),
+		// Local devices can reach listeners on a network address while the kill switch is on
+		ListenerHook: listeners.Report,
 	}
 
 	tunnelCtx, tunnelCancel := context.WithCancel(context.Background())
 
+	// Bind every proxy first, so a port in use fails the start instead of leaving it half up
+	serves := make([]func() error, 0, len(conf.Routines))
+	for _, spawner := range conf.Routines {
+		serve, err := spawner.Listen(tunnelCtx, virtualTun)
+		if err != nil {
+			log.Error(tag, "Proxy listen failed: %v", err)
+			tunnelCancel()
+			listeners.Release()
+			hop.ReleaseProxyPort(handle)
+			util.UnregisterDevice(tunDevice)
+			if uapi != nil {
+				uapi.Close()
+			}
+			tunDevice.Close()
+			return -1
+		}
+		serves = append(serves, serve)
+	}
+
 	tunnelMu.Lock()
 	virtualTunnelHandles[handle] = virtualTun
 	cancelFuncs[handle] = tunnelCancel
+	proxyListeners[handle] = listeners
 	tunnelMu.Unlock()
 
-	for _, spawner := range conf.Routines {
-		go func(s wireproxyawg.RoutineSpawner) {
-			if err := s.SpawnRoutine(tunnelCtx, virtualTun); err != nil {
-				log.Error(tag, "Routine failed: %v", err)
+	for _, serve := range serves {
+		go func() {
+			if err := serve(); err != nil {
+				log.Error(tag, "Proxy failed: %v", err)
 			}
-		}(spawner)
+		}()
 	}
 
 	log.Debug(tag, "Started proxy tunnel for handle %d", handle)
@@ -254,9 +284,11 @@ func turnProxyTunnelOff(virtualTunnelHandle int32) {
 	}
 
 	cancel := cancelFuncs[virtualTunnelHandle]
+	listeners := proxyListeners[virtualTunnelHandle]
 
 	delete(virtualTunnelHandles, virtualTunnelHandle)
 	delete(cancelFuncs, virtualTunnelHandle)
+	delete(proxyListeners, virtualTunnelHandle)
 
 	tunnelMu.Unlock()
 
@@ -279,6 +311,10 @@ func turnProxyTunnelOff(virtualTunnelHandle int32) {
 		virtualTun.Dev.Close()
 	}
 	hop.CloseAttached(virtualTunnelHandle)
+	hop.ReleaseProxyPort(virtualTunnelHandle)
+	if listeners != nil {
+		listeners.Release()
+	}
 
 	statusnotify.Clear(virtualTunnelHandle)
 	handlepkg.ReleaseHandle(virtualTunnelHandle)

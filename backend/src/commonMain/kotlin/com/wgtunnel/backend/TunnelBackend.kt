@@ -12,6 +12,7 @@ import com.wgtunnel.backend.exception.ShellException
 import com.wgtunnel.backend.features.ActiveConfigMonitor
 import com.wgtunnel.backend.features.TunnelRecovery
 import com.wgtunnel.backend.model.BackendMode
+import com.wgtunnel.backend.model.EnginePath
 import com.wgtunnel.backend.model.EngineStartResult
 import com.wgtunnel.backend.model.KillSwitchConfig
 import com.wgtunnel.backend.model.dns.BootstrapResolution
@@ -35,6 +36,7 @@ import com.wgtunnel.backend.util.hasIpv6Peers
 import com.wgtunnel.backend.util.initialBootstrapFamily
 import com.wgtunnel.backend.util.peerIpv6Support
 import com.wgtunnel.backend.util.rebuildModeWithHostMap
+import com.wgtunnel.backend.util.runSuspendCatching
 import com.wgtunnel.backend.util.withEndpointsFrom
 import com.wgtunnel.backend.util.withResolvedEndpoints
 import com.wgtunnel.parser.ActiveConfig
@@ -53,6 +55,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -102,6 +106,17 @@ class TunnelBackend(
     private val byHandle = ConcurrentHashMap<Int, Int>()
     private val byTunnelId = ConcurrentHashMap<Int, Int>()
     private val pendingResolutionJobs = ConcurrentHashMap<Int, Job>()
+    private val enginePaths = ConcurrentHashMap<Int, EnginePath>()
+
+    private data class StartRequest(
+        val tunnel: Tunnel,
+        val mode: BackendMode,
+        val tunnelDnsConfig: TunnelDnsConfig?,
+        val outerConfig: Config?,
+    )
+
+    // What each tunnel was started with, to restart one the kill switch moves while it bootstraps
+    private val startRequests = ConcurrentHashMap<Int, StartRequest>()
 
     /**
      * Handles for which native start succeeded. stopVpn/turnProxyTunnelOff releases those; any
@@ -123,7 +138,7 @@ class TunnelBackend(
     // Desktop VPN tunnels without an MTU follow the network's, like the official desktop clients,
     // changing the interface in place. Proxy mode's netstack can't change MTU while running.
     private suspend fun followNetworkMtu(linkMtu: Int) = tunnelMutex.withLock {
-        _status.value.activeTunnels.forEach { (id, active) ->
+        _status.value.activeTunnels.forEach { [id, active] ->
             if (!active.followsNetworkMtu) return@forEach
             val mode = active.mode as? BackendMode.Vpn ?: return@forEach
             val mtu = MultihopMtu.singleHopAutoMtu(mode.config, linkMtu)
@@ -185,29 +200,44 @@ class TunnelBackend(
         tunnelDnsConfig: TunnelDnsConfig?,
         outerConfig: Config?,
     ): Result<Unit> = tunnelMutex.withLock {
-        runCatching {
+        startLocked(StartRequest(tunnel, mode, tunnelDnsConfig, outerConfig))
+    }
+
+    private fun enginePathFor(mode: BackendMode) =
+        EnginePath.of(
+            mode,
+            killSwitch = _status.value.killSwitch.enabled,
+            killSwitchHoldsInterface = runtimeManager.killSwitchHoldsInterface,
+        )
+
+    private suspend fun startLocked(request: StartRequest): Result<Unit> {
+        val (tunnel, mode, tunnelDnsConfig, outerConfig) = request
+        return try {
             if (_status.value.activeTunnels.containsKey(tunnel.id)) {
                 log.w { "Tunnel ${tunnel.id} already running" }
-                return@runCatching
+                return Result.success(Unit)
             }
+            startRequests[tunnel.id] = request
+            val path = enginePathFor(mode)
+            enginePaths[tunnel.id] = path
 
             // AllowedIPs is narrowed by DisallowedIPs here, so the engine, routes and recovery see
             // the ranges that really go through the tunnel.
             // MTUs are sized here: multihop fits the exit inside the entry and, on desktop, the
             // entry inside the network. A single hop without an MTU gets the platform default,
             // and an IPv6 tunnel never runs below 1280.
-            val (balancedConfig, outerConfig, mtuAdjustments) =
+            val (exit, entry, adjustments) =
                 MultihopMtu.balance(
                     mode.config.resolved(),
                     outerConfig?.resolved(),
                     singleHopDefault = defaultTunnelMtu(),
                     linkMtu = underlayLinkMtu(),
                 )
-            mtuAdjustments.forEach { log.i { "Tunnel ${tunnel.id}: $it" } }
-            val appConfig = multihopAppConfig(tunnel, mode, balancedConfig, outerConfig)
+            adjustments.forEach { log.i { "Tunnel ${tunnel.id}: $it" } }
+            val appConfig = multihopAppConfig(tunnel, mode, exit, entry)
             val followsNetworkMtu =
-                mode is BackendMode.Vpn &&
-                    outerConfig == null &&
+                path == EnginePath.Vpn &&
+                    entry == null &&
                     mode.config.`interface`.mtu?.takeIf { it > 0 } == null
             val mode = mode.withConfig(appConfig)
 
@@ -218,7 +248,7 @@ class TunnelBackend(
                     transportState = Tunnel.State.Starting,
                     mode = mode,
                     tunnelDnsConfig = tunnelDnsConfig,
-                    outerConfig = outerConfig,
+                    outerConfig = entry,
                     followsNetworkMtu = followsNetworkMtu,
                 ),
             )
@@ -228,22 +258,25 @@ class TunnelBackend(
 
             if (scriptsEnabled) mode.config.`interface`.preUp?.let { runScripts(it, tunnel.id) }
 
-            val useFakeDns = tunnelDnsConfig != null || mode is BackendMode.Proxy.KillSwitchPrimary
+            setupServicesForPath(tunnel, mode, path, tunnelDnsConfig, entry)
 
-            setupServicesAndProtectorForMode(tunnel, mode, useFakeDns, outerConfig)
-
-            if (needsBootstrap(mode, tunnelDnsConfig, outerConfig)) {
+            if (needsBootstrap(mode, tunnelDnsConfig, entry)) {
                 pendingResolutionJobs[tunnel.id] =
-                    startTunnelBootstrapJob(tunnel, mode, tunnelDnsConfig, outerConfig)
+                    startTunnelBootstrapJob(tunnel, mode, tunnelDnsConfig, entry)
             } else {
-                startEngineAndRegister(tunnel.id, mode, tunnelDnsConfig, outerConfig = outerConfig)
+                startEngineAndRegister(tunnel.id, mode, tunnelDnsConfig, outerConfig = entry)
                 if (scriptsEnabled) {
                     mode.config.`interface`.postUp?.let { runScripts(it, tunnel.id) }
                 }
                 tunnelJobs[tunnel.id] = startTunnelJobs(tunnel, mode)
             }
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            // Cleans up a cancelled start too, so it can't leave a half started tunnel
+            withContext(NonCancellable) { cleanup(tunnel.id) }
+            currentCoroutineContext().ensureActive()
+            Result.failure(t)
         }
-            .onFailure { cleanup(tunnel.id) }
     }
 
     /**
@@ -309,6 +342,7 @@ class TunnelBackend(
                         tunnelId,
                         handle,
                         mode,
+                        enginePaths[tunnelId] ?: enginePathFor(mode),
                         killSwitchStampedDnsConfig,
                         destroyRuntimeOnFailure,
                         outerConfig,
@@ -399,14 +433,14 @@ class TunnelBackend(
             }
             outer.withResolvedEndpoints(entryHosts)
         }
-        mode.config.peers.forEach { peer ->
-            val chosen = runtimeMode.config.peers.firstOrNull { it.publicKey == peer.publicKey }
-            val resolved = hostMap[peer.publicKey]
+        mode.config.peers.forEach { (val publicKey, val endpoint) ->
+            val chosen = runtimeMode.config.peers.firstOrNull { it.publicKey == publicKey }
+            val resolved = hostMap[publicKey]
             log.d {
                 val key =
-                    if (peer.publicKey.length <= 10) peer.publicKey
-                    else "${peer.publicKey.take(4)}…${peer.publicKey.takeLast(4)}"
-                "Using endpoint $key ${peer.endpoint} → ${chosen?.endpoint}" +
+                    if (publicKey.length <= 10) publicKey
+                    else "${publicKey.take(4)}…${publicKey.takeLast(4)}"
+                "Using endpoint $key $endpoint → ${chosen?.endpoint}" +
                     (resolved?.forcedPort?.let { " (ip4p port=$it)" } ?: "")
             }
         }
@@ -467,8 +501,21 @@ class TunnelBackend(
         outerConfig: Config? = null,
         dnsUnchanged: Boolean = false,
     ) {
-        if (dnsUnchanged && refreshInPlace(handle, tunnel, runtimeMode, outerConfig)) return
+        val oldPath = enginePaths[tunnel.id]
+        val newPath = enginePathFor(runtimeMode)
+        val pathChanged = oldPath != null && oldPath != newPath
+        if (
+            !pathChanged && dnsUnchanged && refreshInPlace(handle, tunnel, runtimeMode, outerConfig)
+        ) {
+            return
+        }
         stopNativeKeepMapped(handle, stopMode)
+        if (pathChanged) {
+            log.i { "Tunnel ${tunnel.id}: kill switch changed, moving $oldPath to $newPath" }
+            releasePathServices(tunnel.id, oldPath)
+            enginePaths[tunnel.id] = newPath
+            setupServicesForPath(tunnel, runtimeMode, newPath, dns, outerConfig)
+        }
         recreateVpnInterfaceIfNeeded(tunnel, runtimeMode)
         startEngineAndRegister(
             tunnel.id,
@@ -501,8 +548,9 @@ class TunnelBackend(
         _status.value.activeTunnels[tunnelId]?.outerConfig
 
     private suspend fun liveOuterEndpoints(handle: Int): Map<PublicKey, String?> =
-        engine.getOuterActiveConfig(handle)?.peers?.associate { it.publicKey to it.endpoint }
-            ?: emptyMap()
+        engine.getOuterActiveConfig(handle)?.peers?.associate { (val publicKey, val endpoint) ->
+            publicKey to endpoint
+        } ?: emptyMap()
 
     private fun resolvedOuterConfig(
         tunnelId: Int,
@@ -516,7 +564,7 @@ class TunnelBackend(
     /** Stop native tunnel and drop ownership; keep Kotlin maps until re-register. */
     private suspend fun stopNativeKeepMapped(handle: Int, mode: BackendMode) {
         nativeOwnedHandles.remove(handle)
-        runCatching { engine.stop(handle, mode) }
+        withContext(NonCancellable) { runSuspendCatching { engine.stop(handle, mode) } }
             .onFailure { log.w(it) { "stopNativeKeepMapped: engine.stop failed handle=$handle" } }
     }
 
@@ -586,7 +634,10 @@ class TunnelBackend(
                     return false
                 }
 
-        val currentEndpoints = currentActiveConfig.peers.associate { it.publicKey to it.endpoint }
+        val currentEndpoints =
+            currentActiveConfig.peers.associate { (val publicKey, val endpoint) ->
+                publicKey to endpoint
+            }
         val networkIpv6 = networkMonitor.networkState.value.ipv6Support()
         val outer = activeOuterConfig(tunnel.id)
         val peerIpv6 = peerIpv6Support(outer, networkIpv6)
@@ -637,48 +688,52 @@ class TunnelBackend(
     }
 
     override suspend fun updateTunnel(tunnel: Tunnel): Result<Unit> = tunnelMutex.withLock {
-        runCatching {
-            if (_status.value.activeTunnels[tunnel.id] == null) return@runCatching
+        runSuspendCatching {
+            if (_status.value.activeTunnels[tunnel.id] == null) return@runSuspendCatching
             updateActiveTunnel(tunnel.id) { it.copy(tunnel = tunnel) }
         }
     }
 
     override suspend fun bounceTunnelDevice(tunnelId: Int, withFreshResolution: Boolean): Boolean =
         tunnelMutex.withLock {
-            val active = _status.value.activeTunnels[tunnelId] ?: return false
-            val mode = active.mode ?: return false
-            val tunnel = active.tunnel ?: return false
-            val handle = byTunnelId[tunnel.id] ?: return false
-
-            val runtimeTunnelDnsConfig = active.getRuntimeTunnelDnsConfig()
-
-            return try {
-                when {
-                    !mode.config.hasDynamicEndpoints() &&
-                        active.outerConfig?.hasDynamicEndpoints() != true -> {
-                        restartWithCurrentMode(handle, tunnel, mode, runtimeTunnelDnsConfig)
-                    }
-                    !withFreshResolution -> {
-                        bounceActiveConfig(handle, tunnel, mode, runtimeTunnelDnsConfig)
-                    }
-                    else -> {
-                        bounceWithFreshDns(handle, tunnel, mode, runtimeTunnelDnsConfig)
-                    }
-                }
-            } catch (t: CancellationException) {
-                throw t
-            } catch (t: Throwable) {
-                log.e(t) { "Tunnel bounce failed for $tunnelId" }
-                if (!isDeviceUp(tunnelId)) {
-                    // The old device is stopped and no new one started. Leave the VPN as it is and
-                    // the tunnel Down for the user to turn off, and stop recovery so it can't
-                    // keep restarting a tunnel that failed for a reason it can't fix.
-                    updateTunnelTransportState(tunnelId, Tunnel.State.Down)
-                    tunnelJobs.remove(tunnelId)?.cancel()
-                }
-                false
-            }
+            bounceLocked(tunnelId, withFreshResolution)
         }
+
+    private suspend fun bounceLocked(tunnelId: Int, withFreshResolution: Boolean): Boolean {
+        val active = _status.value.activeTunnels[tunnelId] ?: return false
+        val mode = active.mode ?: return false
+        val tunnel = active.tunnel ?: return false
+        val handle = byTunnelId[tunnel.id] ?: return false
+
+        val runtimeTunnelDnsConfig = active.getRuntimeTunnelDnsConfig()
+
+        return try {
+            when {
+                !mode.config.hasDynamicEndpoints() &&
+                    active.outerConfig?.hasDynamicEndpoints() != true -> {
+                    restartWithCurrentMode(handle, tunnel, mode, runtimeTunnelDnsConfig)
+                }
+                !withFreshResolution -> {
+                    bounceActiveConfig(handle, tunnel, mode, runtimeTunnelDnsConfig)
+                }
+                else -> {
+                    bounceWithFreshDns(handle, tunnel, mode, runtimeTunnelDnsConfig)
+                }
+            }
+        } catch (t: CancellationException) {
+            throw t
+        } catch (t: Throwable) {
+            log.e(t) { "Tunnel bounce failed for $tunnelId" }
+            if (!isDeviceUp(tunnelId)) {
+                // The old device is stopped and no new one started. Leave the VPN as it is and
+                // the tunnel Down for the user to turn off, and stop recovery so it can't
+                // keep restarting a tunnel that failed for a reason it can't fix.
+                updateTunnelTransportState(tunnelId, Tunnel.State.Down)
+                tunnelJobs.remove(tunnelId)?.cancel()
+            }
+            false
+        }
+    }
 
     private fun isDeviceUp(tunnelId: Int): Boolean =
         byTunnelId[tunnelId]?.let { it in nativeOwnedHandles } == true
@@ -713,6 +768,7 @@ class TunnelBackend(
                     tearDownIfRegistered(tunnel.id, mode)
                     cleanup(tunnel.id)
                 }
+                _events.emit(TunnelEvent.StartFailed(tunnel.id, t))
             } finally {
                 pendingResolutionJobs.remove(tunnel.id, coroutineContext.job)
             }
@@ -738,7 +794,7 @@ class TunnelBackend(
         val nativeOwned = nativeOwnedHandles.remove(handle)
         when {
             nativeOwned && mode != null -> {
-                runCatching { engine.stop(handle, mode) }
+                withContext(NonCancellable) { runSuspendCatching { engine.stop(handle, mode) } }
                     .onFailure {
                         log.w(it) {
                             "stopAndReleaseHandle: engine.stop failed for tunnel $tunnelId"
@@ -757,21 +813,23 @@ class TunnelBackend(
         }
     }
 
-    private suspend fun setupServicesAndProtectorForMode(
+    private suspend fun setupServicesForPath(
         tunnel: Tunnel,
         mode: BackendMode,
-        fakeDns: Boolean,
+        path: EnginePath,
+        tunnelDnsConfig: TunnelDnsConfig?,
         outerConfig: Config?,
     ) {
-        when (mode) {
-            is BackendMode.Proxy.KillSwitchPrimary -> {
+        when (path) {
+            EnginePath.BridgedVpn,
+            EnginePath.ProtectedProxy -> {
+                // The kill switch interface must exist for hev, and as the VPN runtime it protects
+                // the tunnel's sockets
                 runtimeManager.getOrCreateVpnRuntime()
-                runtimeManager.setKillSwitch(mode.killSwitchConfig)
+                _status.value.killSwitch.config?.let { runtimeManager.setKillSwitch(it) }
             }
-            is BackendMode.Proxy.Standard -> {
-                runtimeManager.getOrCreateTunnelRuntime()
-            }
-            is BackendMode.Vpn -> {
+            EnginePath.Proxy -> runtimeManager.getOrCreateTunnelRuntime()
+            EnginePath.Vpn -> {
                 log.i {
                     "VPN: creating TUN/routes/firewall (black-hole) before bootstrap " +
                         "for ${tunnel.name} (id=${tunnel.id})"
@@ -783,8 +841,26 @@ class TunnelBackend(
                     outerConfig?.peers.orEmpty().flatMap { peer ->
                         peer.allowedIPs?.split(",").orEmpty().map { it.trim() }
                     }
-                vpn.createTunInterface(tunnel, mode.config, fakeDns, entryRoutes)
+                vpn.createTunInterface(tunnel, mode.config, tunnelDnsConfig != null, entryRoutes)
             }
+        }
+    }
+
+    /** Releases what [path] alone held for this tunnel. The kill switch's interface stays. */
+    private suspend fun releasePathServices(tunnelId: Int, path: EnginePath) {
+        when (path) {
+            EnginePath.Vpn -> {
+                applyStrictSplit(enabled = false, included = emptyList(), excluded = emptyList())
+                runtimeManager.destroyVpnRuntime(listOf(tunnelId))
+            }
+            EnginePath.Proxy -> {
+                val others = enginePaths.count { [id, p] ->
+                    id != tunnelId && p == EnginePath.Proxy
+                }
+                if (others == 0) runtimeManager.destroyTunnelRuntime()
+            }
+            EnginePath.BridgedVpn,
+            EnginePath.ProtectedProxy -> Unit
         }
     }
 
@@ -794,11 +870,7 @@ class TunnelBackend(
         pendingResolutionJobs.remove(tunnelId)?.cancel()
         tunnelJobs.remove(tunnelId)?.cancel()
 
-        val activeTunnels = _status.value.activeTunnels
-        val active = activeTunnels[tunnelId]
-        val mode = active?.mode
-
-        val proxyTypeCount = activeTunnels.values.count { it.mode is BackendMode.Proxy.Standard }
+        val mode = _status.value.activeTunnels[tunnelId]?.mode
 
         val handle = byTunnelId[tunnelId]
         if (handle != null) {
@@ -806,16 +878,11 @@ class TunnelBackend(
         }
 
         removeActiveTunnel(tunnelId)
+        startRequests.remove(tunnelId)
 
-        // VPN mode owns the TUN / VpnService session. Kill switch is independent
-        // and must not be started or stopped here (including KillSwitchPrimary).
-        if (mode is BackendMode.Vpn) {
-            applyStrictSplit(enabled = false, included = emptyList(), excluded = emptyList())
-            runtimeManager.destroyVpnRuntime(listOf(tunnelId))
-        }
-        if (proxyTypeCount == 1) {
-            runtimeManager.destroyTunnelRuntime()
-        }
+        // The kill switch is independent and is not started or stopped here
+        enginePaths[tunnelId]?.let { releasePathServices(tunnelId, it) }
+        enginePaths.remove(tunnelId)
     }
 
     private suspend fun runScripts(commands: List<String>, tunnelId: Int) {
@@ -826,6 +893,9 @@ class TunnelBackend(
                 }
             }
         } catch (t: Throwable) {
+            if (t is CancellationException) {
+                currentCoroutineContext().ensureActive()
+            }
             log.w(t) { "Shell commands failed" }
             if (t is ShellException.NoAccess) {
                 _events.emit(TunnelEvent.NoRootShellAccess(tunnelId = tunnelId))
@@ -834,8 +904,8 @@ class TunnelBackend(
     }
 
     override suspend fun stop(id: Int): Result<Unit> = tunnelMutex.withLock {
-        runCatching {
-            val activeTun = _status.value.activeTunnels[id] ?: return@runCatching
+        runSuspendCatching {
+            val activeTun = _status.value.activeTunnels[id] ?: return@runSuspendCatching
             updateTunnelTransportState(id, Tunnel.State.Stopping)
             try {
                 stopTunnelInternal(id, activeTun)
@@ -879,40 +949,53 @@ class TunnelBackend(
         }
     }
 
-    override suspend fun setAllowedLocalNetworks(networks: Set<String>) = runCatching {
+    override suspend fun setAllowedLocalNetworks(networks: Set<String>) = runSuspendCatching {
         runtimeManager.setAllowedLocalNetworks(networks)
     }
 
-    override suspend fun setKillSwitch(config: KillSwitchConfig) = runCatching {
-        runtimeManager.setKillSwitch(config)
-        _status.update { current ->
-            current.copy(
-                killSwitch = current.killSwitch.copy(enabled = true, config = config),
-                activeTunnels =
-                    current.activeTunnels.mapValues { (_, tunnel) ->
-                        val mode = tunnel.mode
-                        if (mode is BackendMode.Proxy.KillSwitchPrimary) {
-                            tunnel.copy(mode = mode.copy(killSwitchConfig = config))
-                        } else {
-                            tunnel
-                        }
-                    },
-            )
+    override suspend fun setKillSwitch(config: KillSwitchConfig) = tunnelMutex.withLock {
+        runSuspendCatching {
+            runtimeManager.setKillSwitch(config)
+            _status.update {
+                it.copy(killSwitch = KillSwitchState(config))
+            }
+            moveEnginePaths()
         }
     }
 
-    override suspend fun disableKillSwitch() = runCatching {
-        runtimeManager.setKillSwitch(null)
-        _status.update {
-            it.copy(
-                killSwitch =
-                    KillSwitchState(
-                        enabled = false,
-                        config = null,
-                        primaryTunnel = it.killSwitch.primaryTunnel,
-                    ),
-            )
+    override suspend fun disableKillSwitch() = tunnelMutex.withLock {
+        runSuspendCatching {
+            _status.update { it.copy(killSwitch = KillSwitchState()) }
+            // VPN tunnels first, so their interface takes over from the kill switch's
+            moveEnginePaths { it == EnginePath.Vpn }
+            runtimeManager.setKillSwitch(null)
+            // Proxy tunnels once the kill switch's interface is gone, or their first handshake
+            // goes into it
+            moveEnginePaths()
         }
+    }
+
+    // Android runs a tunnel differently behind the kill switch, so a change restarts its device
+    private suspend fun moveEnginePaths(include: (EnginePath) -> Boolean = { true }) {
+        _status.value.activeTunnels.forEach { [id, active] ->
+            val mode = active.mode ?: return@forEach
+            val old = enginePaths[id] ?: return@forEach
+            val new = enginePathFor(mode)
+            if (old == new || !include(new)) return@forEach
+            runSuspendCatching {
+                val handle = byTunnelId[id]
+                if (handle != null && handle in nativeOwnedHandles) {
+                    bounceLocked(id, withFreshResolution = false)
+                } else {
+                    // Still bootstrapping, so start it again on the new path
+                    val request = startRequests[id] ?: return@forEach
+                    stopTunnelInternal(id, active)
+                    startLocked(request.copy(tunnel = active.tunnel ?: request.tunnel)).getOrThrow()
+                }
+            }
+                .onFailure { log.e(it) { "Tunnel $id: failed to move from $old to $new" } }
+        }
+        applicationProvider.refreshStatusUi()
     }
 
     override suspend fun setBootstrapDnsMode(mode: DnsBoostrapMode) {
@@ -928,11 +1011,8 @@ class TunnelBackend(
     }
 
     override suspend fun stopAllActiveTunnels() = tunnelMutex.withLock {
-        val vpnIds =
-            _status.value.activeTunnels
-                .filter { it.value.mode is BackendMode.Vpn }
-                .mapNotNull { it.value.tunnel?.id }
-        _status.value.activeTunnels.forEach { (id, tunnel) -> stopTunnelInternal(id, tunnel) }
+        val vpnIds = enginePaths.filterValues { it == EnginePath.Vpn }.keys.toList()
+        _status.value.activeTunnels.forEach { [id, tunnel] -> stopTunnelInternal(id, tunnel) }
         applicationProvider.refreshStatusUi()
         runtimeManager.destroyTunnelRuntime()
         runtimeManager.destroyVpnRuntime(vpnIds)
@@ -1037,7 +1117,7 @@ class TunnelBackend(
                 status.mapNotNull { it.activeTunnels[tunnelId] },
                 networkMonitor.networkState.filterNotNull(),
                 powerManager.powerState,
-            ) { active, network, power ->
+            ) { active, network, (val awake, val wakeCount) ->
                 TunnelRecovery.Snapshot(
                     shouldArmFailureRecovery = active.shouldArmFailureRecovery(network.isUsable),
                     shouldKeepFailureRecoveryEpisode =
@@ -1050,8 +1130,8 @@ class TunnelBackend(
                     networkIpv6 = networkIpv6(active, network.ipv6Support()),
                     activeNetworkKey = network.key,
                     networkValidated = network.isValidated,
-                    deviceAwake = power.awake,
-                    wakeEpoch = power.wakeCount,
+                    deviceAwake = awake,
+                    wakeEpoch = wakeCount,
                     recovery = recovery(active),
                 )
             }

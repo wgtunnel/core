@@ -312,11 +312,6 @@ func (r *linuxRouter) syncDeviceParams(link netlink.Link, newC, prevC *router.Co
 	if newC.MTU > 0 && newC.MTU != prevC.MTU {
 		_ = netlink.LinkSetMTU(link, newC.MTU)
 	}
-
-	// sync ListenPort for fw
-	if newC.ListenPort != 0 && newC.ListenPort != prevC.ListenPort {
-		_ = r.fw.SetTunnelPort(newC.ListenPort)
-	}
 }
 
 func (r *linuxRouter) syncDNS(newC, prevC *router.Config) error {

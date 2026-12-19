@@ -45,6 +45,28 @@ object AllowedIpsCalculator {
     val LAN_BYPASS_BASE = IPV4_PUBLIC + IPV6_PUBLIC
     val ALL_IPS = listOf(IPV4_ALL_NETWORKS, IPV6_ALL_NETWORKS)
 
+    /**
+     * What the kill switch lets bypass it when local network access is on. Unicast private ranges,
+     * plus the broadcast and multicast groups LAN discovery and DHCP use.
+     */
+    val LOCAL_NETWORKS =
+        setOf(
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+            "255.255.255.255/32",
+            "224.0.0.0/24",
+            "239.0.0.0/8",
+            "fc00::/7",
+            "fe80::/10",
+            "ff01::/16",
+            "ff02::/16",
+            "ff03::/16",
+            "ff04::/16",
+            "ff05::/16",
+        )
+
     fun calculateLanBypass(dnsServers: Collection<String>): List<String> {
         val result = LAN_BYPASS_BASE.toMutableSet()
 

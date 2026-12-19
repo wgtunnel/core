@@ -2,6 +2,7 @@ package com.wgtunnel.backend
 
 import com.wgtunnel.backend.exception.BackendException
 import com.wgtunnel.backend.model.BackendMode
+import com.wgtunnel.backend.model.EnginePath
 import com.wgtunnel.backend.model.EngineStartResult
 import com.wgtunnel.backend.model.ProxyConfig
 import com.wgtunnel.backend.model.dns.ForeignDnsPolicy
@@ -15,6 +16,9 @@ import com.wgtunnel.parser.ActiveConfig
 import com.wgtunnel.parser.Config
 import com.wgtunnel.parser.PeerSection
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 
 internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager) : TunnelEngine {
@@ -24,10 +28,15 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
         encodeDefaults = true
     }
 
+    private val paths = ConcurrentHashMap<Int, EnginePath>()
+
+    private fun pathOf(handle: Int) = paths[handle] ?: EnginePath.Vpn
+
     override suspend fun start(
         tunnelId: Int,
         handle: Int,
         mode: BackendMode,
+        path: EnginePath,
         tunnelDnsConfig: TunnelDnsConfig?,
         destroyRuntimeOnFailure: Boolean,
         outerConfig: Config?,
@@ -45,7 +54,7 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
         val runtimeDnsConfig =
             tunnelDnsConfig
                 ?: run {
-                    if (mode is BackendMode.Proxy.KillSwitchPrimary) {
+                    if (path == EnginePath.BridgedVpn) {
                         val servers =
                             mode.config.parseDnsServersOnly().map { DnsHostUtils.ensurePort53(it) }
                         if (servers.isEmpty()) {
@@ -67,49 +76,57 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
                 json.encodeToString(it)
             }
 
-        when (mode) {
-            is BackendMode.Proxy.KillSwitchPrimary -> {
-                val proxyConfig = buildBridgeProxyConfig()
+        when (path) {
+            EnginePath.BridgedVpn ->
+                startProxyTunnel(
+                    handle,
+                    ifName,
+                    mode.config,
+                    buildBridgeProxyConfig(),
+                    protect = true,
+                    bridge = true,
+                    proxyDnsJson,
+                    outerQuick,
+                    runtimeDnsConfig,
+                )
+            EnginePath.Proxy,
+            EnginePath.ProtectedProxy -> {
+                val proxyConfig =
+                    (mode as? BackendMode.Proxy)?.proxyConfig
+                        ?: throw BackendException.InternalError("Proxy path without a proxy mode")
+                // Binds and connects, which Android forbids on the main thread
+                withContext(Dispatchers.IO) {
+                    proxyConfig.socks5?.let { (host, port) ->
+                        // The SOCKS5 UDP relay shares the port number
+                        if (!PortUtils.awaitProxyPortAvailable(port, host, udp = true)) {
+                            throw BackendException.Socks5PortUnavailable(
+                                "SOCKS5 port $port is already in use.",
+                                port,
+                            )
+                        }
+                    }
+                    proxyConfig.http?.let { (host, port) ->
+                        if (!PortUtils.awaitProxyPortAvailable(port, host, udp = false)) {
+                            throw BackendException.HttpPortUnavailable(
+                                "HTTP listener port $port is already in use.",
+                                port,
+                            )
+                        }
+                    }
+                }
                 startProxyTunnel(
                     handle,
                     ifName,
                     mode.config,
                     proxyConfig,
-                    withBridge = true,
-                    runtimeDnsConfig,
+                    protect = path == EnginePath.ProtectedProxy,
+                    bridge = false,
                     proxyDnsJson,
                     outerQuick,
-                )
-            }
-            is BackendMode.Proxy.Standard -> {
-                mode.proxyConfig.socks5?.port?.let { port ->
-                    if (!PortUtils.isTcpPortAvailable(port)) {
-                        throw BackendException.Socks5PortUnavailable(
-                            "SOCKS5 port $port is already in use.",
-                            port,
-                        )
-                    }
-                }
-                mode.proxyConfig.http?.port?.let { port ->
-                    if (!PortUtils.isTcpPortAvailable(port)) {
-                        throw BackendException.HttpPortUnavailable(
-                            "HTTP listener port $port is already in use.",
-                            port,
-                        )
-                    }
-                }
-                startProxyTunnel(
-                    handle,
-                    ifName,
-                    mode.config,
-                    mode.proxyConfig,
-                    withBridge = false,
                     runtimeDnsConfig,
-                    proxyDnsJson,
-                    outerQuick,
                 )
             }
-            is BackendMode.Vpn ->
+            EnginePath.Vpn ->
                 startVpnTunnel(
                     tunnelId,
                     handle,
@@ -121,6 +138,7 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
                     strictSplitTunnel,
                 )
         }
+        paths[handle] = path
 
         return EngineStartResult(
             tunnelId = tunnelId,
@@ -132,19 +150,17 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
 
     override suspend fun updatePeers(handle: Int, mode: BackendMode, peers: List<PeerSection>) {
         val config = mode.config.copy(peers = peers)
-        when (mode) {
-            is BackendMode.Proxy ->
-                ProxyBackend.updateProxyTunnelPeers(handle, config.asQuickString())
-            is BackendMode.Vpn -> VpnBackend.updateTunnelPeers(handle, config.asQuickString())
+        if (pathOf(handle).isProxyEngine) {
+            ProxyBackend.updateProxyTunnelPeers(handle, config.asQuickString())
+        } else {
+            VpnBackend.updateTunnelPeers(handle, config.asQuickString())
         }
     }
 
     override suspend fun getActiveConfig(handle: Int, mode: BackendMode): ActiveConfig? {
         val raw =
-            when (mode) {
-                is BackendMode.Proxy -> ProxyBackend.getProxyConfig(handle)
-                is BackendMode.Vpn -> VpnBackend.getConfig(handle)
-            }
+            if (pathOf(handle).isProxyEngine) ProxyBackend.getProxyConfig(handle)
+            else VpnBackend.getConfig(handle)
         return raw?.let { ActiveConfig.parseFromIpc(it) }
     }
 
@@ -156,10 +172,11 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
         VpnBackend.getOuterConfig(handle)?.let { ActiveConfig.parseFromIpc(it) }
 
     override suspend fun stop(handle: Int, mode: BackendMode) {
-        when (mode) {
-            is BackendMode.Proxy.Standard -> ProxyBackend.turnProxyTunnelOff(handle)
-            is BackendMode.Vpn -> VpnBackend.turnOff(handle)
-            is BackendMode.Proxy.KillSwitchPrimary -> {
+        when (paths.remove(handle) ?: EnginePath.Vpn) {
+            EnginePath.Vpn -> VpnBackend.turnOff(handle)
+            EnginePath.Proxy,
+            EnginePath.ProtectedProxy -> ProxyBackend.turnProxyTunnelOff(handle)
+            EnginePath.BridgedVpn -> {
                 ProxyBackend.turnProxyTunnelOff(handle)
                 runtimeManager.getOrCreateVpnRuntime().stopHevSocks5Bridge()
             }
@@ -208,7 +225,7 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
         if (rc < 0) {
             clearStrictSplit()
             if (destroyRuntimeOnFailure) {
-                runCatching { runtimeManager.destroyVpnRuntime(listOf(tunnelId)) }
+                val _ = runCatching { runtimeManager.destroyVpnRuntime(listOf(tunnelId)) }
             }
             throw BackendException.InternalError("Internal native error with code: $rc")
         }
@@ -223,10 +240,11 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
         ifName: String,
         config: Config,
         proxyConfig: ProxyConfig,
-        withBridge: Boolean,
-        runtimeDnsConfig: TunnelDnsConfig?,
+        protect: Boolean,
+        bridge: Boolean,
         dnsConfigJson: String?,
         outerQuick: String?,
+        runtimeDnsConfig: TunnelDnsConfig?,
     ) {
         val quickConfig = buildProxiedQuickString(config, proxyConfig, runtimeDnsConfig)
         val rc =
@@ -235,14 +253,14 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
                 ifName,
                 quickConfig,
                 runtimeManager.uapiPath,
-                if (withBridge) 1 else 0,
+                if (protect) 1 else 0,
                 dnsConfigJson,
                 outerQuick,
             )
         if (rc < 0) {
             throw BackendException.InternalError("Internal native error")
         }
-        if (withBridge) {
+        if (bridge) {
             try {
                 val port =
                     proxyConfig.socks5?.port
@@ -253,7 +271,7 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
                 runtimeManager.getOrCreateVpnRuntime().startHevSocks5Bridge(port, pass)
             } catch (t: Throwable) {
                 // Native start already took ownership; tear down so the caller can release cleanly.
-                runCatching { ProxyBackend.turnProxyTunnelOff(handle) }
+                val _ = runCatching { ProxyBackend.turnProxyTunnelOff(handle) }
                 throw t
             }
         }
@@ -263,7 +281,7 @@ internal class WireGuardTunnelEngine(private val runtimeManager: RuntimeManager)
         ProxyConfig(
             socks5 =
                 ProxyConfig.Socks5(
-                    port = PortUtils.getAvailableTcpPort(VpnRuntime.HEV_BRIDGE_TRAFFIC_TAG),
+                    port = PortUtils.getAvailableTcpUdpPort(VpnRuntime.HEV_BRIDGE_TRAFFIC_TAG),
                     username = LOCKDOWN_USERNAME,
                     password = UUID.randomUUID().toString(),
                 ),

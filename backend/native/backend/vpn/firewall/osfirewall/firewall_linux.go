@@ -15,7 +15,9 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/google/nftables"
@@ -63,13 +65,13 @@ const (
 )
 
 type LinuxFirewall struct {
+	// mu serializes changes, as proxy tunnels report their listeners from their own goroutines
+	mu   sync.Mutex
 	conn *nftables.Conn
 	nft4 *nftable // IPv4 tables, never nil
 	nft6 *nftable // IPv6 tables or nil if no IPv6 support
 
 	v6Available bool
-
-	tunnelPort uint16
 
 	tunnelReqV4       atomic.Bool
 	tunnelReqV6       atomic.Bool
@@ -82,6 +84,9 @@ type LinuxFirewall struct {
 	localNets      []netip.Prefix              // allowed local networks, applied whenever blocking
 	tunnelExcepts  []netip.Prefix              // the active tunnel's DisallowedIPs, applied with localNets
 	tunnelRules    map[string][]*nftables.Rule // For tracking iface tunnel bypass rules
+
+	proxyInbound      map[int32][]firewall.InboundPort // proxy listeners open to the local network
+	proxyInboundRules []*nftables.Rule
 
 	// tables an earlier process left, until taken over or removed
 	leftover bool
@@ -136,13 +141,15 @@ func (f *LinuxFirewall) Release(bool) error { return nil }
 func (f *LinuxFirewall) SetAcrossReboot(bool) error { return nil }
 
 func (f *LinuxFirewall) AddTunnelBypasses(iface string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if !f.IsEnabled() {
 		return errors.New("kill switch must be enabled to add tunnel bypasses")
 	}
 	iface = strings.Clone(iface)
 
 	// remove old rules
-	_ = f.RemoveTunnelBypasses(iface)
+	_ = f.removeTunnelBypasses(iface)
 
 	var newRules []*nftables.Rule
 
@@ -152,11 +159,6 @@ func (f *LinuxFirewall) AddTunnelBypasses(iface string) error {
 		if err != nil {
 			return fmt.Errorf("get output chain: %w", err)
 		}
-
-		// apply tunnel mark
-		bootstrapRule := createFwmarkRule(table.Filter, outputChain, mark.LinuxBootstrapMarkNum)
-		f.conn.InsertRule(bootstrapRule)
-		newRules = append(newRules, bootstrapRule)
 
 		// allow input for DNS boostrap
 		stateRule := &nftables.Rule{
@@ -206,6 +208,12 @@ func (f *LinuxFirewall) AddTunnelBypasses(iface string) error {
 }
 
 func (f *LinuxFirewall) RemoveTunnelBypasses(iface string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.removeTunnelBypasses(iface)
+}
+
+func (f *LinuxFirewall) removeTunnelBypasses(iface string) error {
 	if !f.IsEnabled() {
 		log.Debug(tag, "Firewall is not enabled, skipping")
 		return nil
@@ -232,7 +240,6 @@ func (f *LinuxFirewall) RemoveTunnelBypasses(iface string) error {
 		if err != nil {
 			continue
 		}
-		f.deleteMatchingRule(createFwmarkRule(table.Filter, outputChain, mark.LinuxBootstrapMarkNum))
 		f.deleteMatchingRule(tunnelOifAcceptRule(table.Filter, outputChain, iface))
 	}
 
@@ -280,6 +287,8 @@ func (f *LinuxFirewall) deleteMatchingRule(template *nftables.Rule) {
 }
 
 func (f *LinuxFirewall) Disable() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	// No IsEnabled shortcut, the tables may belong to an earlier process.
 	for _, family := range []nftables.TableFamily{nftables.TableFamilyIPv4, nftables.TableFamilyIPv6} {
 		if err := deleteTableIfExists(f.conn, family, tableName); err != nil {
@@ -291,6 +300,7 @@ func (f *LinuxFirewall) Disable() error {
 	}
 
 	f.localAddrRules = nil
+	f.proxyInboundRules = nil
 	f.tunnelRules = make(map[string][]*nftables.Rule)
 	f.nft4.Filter, f.nft4.Nat = nil, nil
 	if f.nft6 != nil {
@@ -310,6 +320,8 @@ func (f *LinuxFirewall) Disable() error {
 }
 
 func (f *LinuxFirewall) AllowLocalNetworks(prefixes []netip.Prefix) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.localNets = append([]netip.Prefix(nil), prefixes...)
 	f.removeLocalAddrRules()
 	if !f.IsEnabled() {
@@ -320,6 +332,8 @@ func (f *LinuxFirewall) AllowLocalNetworks(prefixes []netip.Prefix) error {
 }
 
 func (f *LinuxFirewall) SetTunnelExceptions(prefixes []netip.Prefix) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.tunnelExcepts = append([]netip.Prefix(nil), prefixes...)
 	f.removeLocalAddrRules()
 	if !f.IsEnabled() {
@@ -391,6 +405,8 @@ func (f *LinuxFirewall) applyLocalNets() error {
 }
 
 func (f *LinuxFirewall) RemoveLocalNetworks() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.localNets = nil
 	f.removeLocalAddrRules()
 	if !f.IsEnabled() {
@@ -457,76 +473,6 @@ func (e errorChainNotFound) Error() string {
 
 func (e errorChainNotFound) Is(target error) bool {
 	return target == ErrChainNotFound
-}
-
-// SetTunnelPort adds punch rules for inbound UDP on the port.
-func (f *LinuxFirewall) SetTunnelPort(port uint16) error {
-	for _, table := range f.getTables() {
-		inputChain, err := getChainFromTable(f.conn, table.Filter, chainNameInput)
-		if err != nil {
-			return fmt.Errorf("get input chain: %w", err)
-		}
-		if err := addAcceptOnPortRule(f.conn, table.Filter, inputChain, port); err != nil {
-			return fmt.Errorf("add accept on port rule: %w", err)
-		}
-	}
-	if err := f.conn.Flush(); err != nil {
-		return fmt.Errorf("flush after adding port punch: %w", err)
-	}
-	f.tunnelPort = port
-	log.Debug(tag, "Added tunnel port punch for UDP port %d", port)
-	return nil
-}
-
-// addAcceptOnPortRule adds the rule if not exist
-func addAcceptOnPortRule(conn *nftables.Conn, table *nftables.Table, chain *nftables.Chain, port uint16) error {
-	rule := createAcceptOnPortRule(table, chain, port)
-	existing, err := findRule(conn, rule)
-	if err != nil {
-		return fmt.Errorf("find rule: %w", err)
-	}
-	if existing != nil {
-		return nil // Already exists
-	}
-	conn.InsertRule(rule)
-	return nil // Flush called outside
-}
-
-// createAcceptOnPortRule creates ACCEPT rule for UDP dport.
-func createAcceptOnPortRule(table *nftables.Table, chain *nftables.Chain, port uint16) *nftables.Rule {
-	portBytes := make([]byte, 2)
-	// for network byte order
-	binary.BigEndian.PutUint16(portBytes, port)
-	return &nftables.Rule{
-		Table: table,
-		Chain: chain,
-		Exprs: []expr.Any{
-			// load layer 4 protocol (for UDP/TCP) in register 1 temp storage
-			&expr.Meta{
-				Key:      expr.MetaKeyL4PROTO,
-				Register: 1,
-			},
-			// check if loaded register 1 storage is UDP
-			&expr.Cmp{
-				Op:       expr.CmpOpEq,
-				Register: 1,
-				Data:     []byte{unix.IPPROTO_UDP},
-			},
-			// load the destination port from register 1
-			newLoadDportExpr(1),
-			// check if the port matches our wg listener port
-			&expr.Cmp{
-				Op:       expr.CmpOpEq,
-				Register: 1,
-				Data:     portBytes,
-			},
-			&expr.Counter{},
-			// allow it on the firewall
-			&expr.Verdict{
-				Kind: expr.VerdictAccept,
-			},
-		},
-	}
 }
 
 // newLoadDportExpr loads dport to register
@@ -790,7 +736,122 @@ func (f *LinuxFirewall) reconcile() error {
 			return fmt.Errorf("allow local networks: %w", err)
 		}
 	}
+	if err := f.applyProxyInbound(); err != nil {
+		return fmt.Errorf("open proxy listeners: %w", err)
+	}
 	return nil
+}
+
+// SetProxyInbound opens a proxy tunnel's listeners to the local network. Nil removes them.
+// They are kept while the kill switch is off and applied whenever it blocks.
+func (f *LinuxFirewall) SetProxyInbound(handle int32, ports []firewall.InboundPort) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(ports) == 0 {
+		if _, ok := f.proxyInbound[handle]; !ok {
+			return nil
+		}
+		delete(f.proxyInbound, handle)
+	} else {
+		if f.proxyInbound == nil {
+			f.proxyInbound = make(map[int32][]firewall.InboundPort)
+		}
+		f.proxyInbound[handle] = slices.Clone(ports)
+	}
+	if !f.IsEnabled() {
+		return nil
+	}
+	return f.applyProxyInbound()
+}
+
+// applyProxyInbound replaces the proxy inbound rules on every blocking table. Input accepts
+// local sources to the port and output accepts the replies, so nothing else gets through.
+func (f *LinuxFirewall) applyProxyInbound() error {
+	for _, r := range f.proxyInboundRules {
+		if existing, _ := findRule(f.conn, r); existing != nil {
+			f.conn.DelRule(existing)
+		}
+	}
+	f.proxyInboundRules = nil
+	ports := firewall.InboundPortList(f.proxyInbound)
+	for _, table := range f.getTables() {
+		if table.Filter == nil {
+			continue
+		}
+		in, errIn := getChainFromTable(f.conn, table.Filter, chainNameInput)
+		out, errOut := getChainFromTable(f.conn, table.Filter, chainNameOutput)
+		if errIn != nil || errOut != nil {
+			continue
+		}
+		for _, src := range firewall.LocalSources {
+			if !prefixMatchesTable(src, table.Proto) {
+				continue
+			}
+			for _, p := range ports {
+				for _, r := range []*nftables.Rule{
+					inboundPortRule(table.Filter, in, src, p, true),
+					inboundPortRule(table.Filter, out, src, p, false),
+				} {
+					f.conn.InsertRule(r)
+					f.proxyInboundRules = append(f.proxyInboundRules, r)
+				}
+			}
+		}
+	}
+	if err := f.conn.Flush(); err != nil {
+		return fmt.Errorf("flush proxy inbound rules: %w", err)
+	}
+	if len(ports) > 0 {
+		log.Debug(tag, "Proxy listeners open to the local network: %v", ports)
+	}
+	return nil
+}
+
+// inboundPortRule accepts p from src on input, or its replies to src on output.
+func inboundPortRule(table *nftables.Table, chain *nftables.Chain, src netip.Prefix, p firewall.InboundPort, input bool) *nftables.Rule {
+	proto := byte(unix.IPPROTO_UDP)
+	if p.Proto == "tcp" {
+		proto = unix.IPPROTO_TCP
+	}
+	// the remote address is the source on input and the destination on output
+	addrOffset, portOffset := uint32(16), uint32(0)
+	if input {
+		addrOffset, portOffset = 12, 2
+	}
+	addrLen := uint32(4)
+	mask := maskOf(src)
+	if src.Addr().Is6() {
+		addrLen = 16
+		addrOffset = 24
+		if input {
+			addrOffset = 8
+		}
+		mask = make([]byte, 16)
+		bits := src.Bits()
+		for i := 0; i < bits/8; i++ {
+			mask[i] = 0xff
+		}
+		if bits%8 != 0 {
+			mask[bits/8] = 0xff << (8 - uint(bits%8))
+		}
+	}
+	port := make([]byte, 2)
+	binary.BigEndian.PutUint16(port, p.Port)
+	return &nftables.Rule{
+		Table: table,
+		Chain: chain,
+		Exprs: []expr.Any{
+			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{proto}},
+			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: addrOffset, Len: addrLen},
+			&expr.Bitwise{SourceRegister: 1, DestRegister: 1, Len: addrLen, Mask: mask, Xor: make([]byte, addrLen)},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: src.Masked().Addr().AsSlice()},
+			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: portOffset, Len: 2},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: port},
+			&expr.Counter{},
+			&expr.Verdict{Kind: expr.VerdictAccept},
+		},
+	}
 }
 
 // releaseFamily removes just that family's DROP rules by re-resolving their
@@ -827,12 +888,16 @@ func (f *LinuxFirewall) releaseFamily(family nftables.TableFamily) {
 }
 
 func (f *LinuxFirewall) SetTunnelRequirement(v4, v6 bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.tunnelReqV4.Store(v4)
 	f.tunnelReqV6.Store(v6)
 	return f.reconcile()
 }
 
 func (f *LinuxFirewall) SetIndependentLockdown(enabled bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.persistKillSwitch.Store(enabled)
 	return f.reconcile()
 }
@@ -919,6 +984,16 @@ func (f *LinuxFirewall) addKillSwitchRules(tables []*nftable) error {
 			f.conn.InsertRule(bypassRule)
 		}
 
+		// Peer hostname lookups, which proxy tunnels need too since they add no tunnel bypasses
+		bootstrapRule := createFwmarkRule(table.Filter, outputChain, mark.LinuxBootstrapMarkNum)
+		existingBootstrap, err := findRule(f.conn, bootstrapRule)
+		if err != nil {
+			return fmt.Errorf("find kill-switch bootstrap mark rule: %w", err)
+		}
+		if existingBootstrap == nil {
+			f.conn.InsertRule(bootstrapRule)
+		}
+
 		if err := f.addVirtIfaceAccept(table.Filter, outputChain); err != nil {
 			return err
 		}
@@ -932,6 +1007,7 @@ func (f *LinuxFirewall) addKillSwitchRules(tables []*nftable) error {
 	if err := f.conn.Flush(); err != nil {
 		return fmt.Errorf("flush after adding kill switch: %w", err)
 	}
+	f.addWireGuardInbound(tables)
 	log.Debug(tag, "Kill switch rules added.")
 	return nil
 }
@@ -1020,6 +1096,7 @@ func (f *LinuxFirewall) takeOverLeftover(tables []*nftable) error {
 
 		f.conn.InsertRule(loopbackRule(t, out))
 		f.conn.InsertRule(createFwmarkRule(t, out, mark.LinuxBypassMarkNum))
+		f.conn.InsertRule(createFwmarkRule(t, out, mark.LinuxBootstrapMarkNum))
 		for _, r := range virtIfaceAcceptRules(t, out) {
 			f.conn.InsertRule(r)
 		}
@@ -1211,6 +1288,61 @@ func newLoadDaddrExpr(proto nftables.TableFamily, destReg uint32) (expr.Any, err
 		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported family %v", proto)
+	}
+}
+
+// addWireGuardInbound lets peers reach our WireGuard sockets first, as when the server
+// sends after an idle tunnel's conntrack entry expired. It runs in its own batch, so a
+// kernel without the nftables socket match only loses this rule.
+func (f *LinuxFirewall) addWireGuardInbound(tables []*nftable) {
+	for _, table := range tables {
+		inputChain, err := getChainFromTable(f.conn, table.Filter, chainNameInput)
+		if err != nil {
+			log.Error(tag, "Get input chain for WireGuard inbound: %v", err)
+			continue
+		}
+		rule := wireGuardInboundRule(table.Filter, inputChain)
+		existing, err := findRule(f.conn, rule)
+		if err != nil {
+			log.Error(tag, "Find WireGuard inbound rule: %v", err)
+			continue
+		}
+		if existing == nil {
+			f.conn.InsertRule(rule)
+		}
+	}
+	if err := f.conn.Flush(); err != nil {
+		log.Error(tag, "WireGuard inbound rule unavailable, peers can't reach an idle tunnel first: %v", err)
+	}
+}
+
+// wireGuardInboundRule accepts UDP delivered to a socket with the bypass mark, which only
+// our WireGuard binds set. Other apps can't set a mark without CAP_NET_ADMIN.
+func wireGuardInboundRule(table *nftables.Table, chain *nftables.Chain) *nftables.Rule {
+	maskBytes := make([]byte, 4)
+	binary.LittleEndian.PutUint32(maskBytes, mark.LinuxFwmarkMaskNum)
+
+	markBytes := make([]byte, 4)
+	binary.LittleEndian.PutUint32(markBytes, mark.LinuxBypassMarkNum)
+
+	return &nftables.Rule{
+		Table: table,
+		Chain: chain,
+		Exprs: []expr.Any{
+			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_UDP}},
+			&expr.Socket{Key: expr.SocketKeyMark, Register: 1},
+			&expr.Bitwise{
+				SourceRegister: 1,
+				DestRegister:   1,
+				Len:            4,
+				Mask:           maskBytes,
+				Xor:            []byte{0x00, 0x00, 0x00, 0x00},
+			},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: markBytes},
+			&expr.Counter{},
+			&expr.Verdict{Kind: expr.VerdictAccept},
+		},
 	}
 }
 

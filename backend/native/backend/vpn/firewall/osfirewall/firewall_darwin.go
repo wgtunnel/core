@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,12 +54,15 @@ func useInstanceNames() {
 type DarwinFirewall struct {
 	mu sync.Mutex
 
-	tunName    string
-	listenPort uint16
-	localNets  []netip.Prefix
+	tunName   string
+	localNets []netip.Prefix
 	// the active tunnel's DisallowedIPs, passed with localNets
 	tunnelExcepts []netip.Prefix
 	peerPass      []netip.Prefix
+	// listen ports of local proxy tunnels, which have no router to permit their peers
+	proxyPorts map[int32]uint16
+	// proxy listeners on a network address, open to the local network
+	proxyInbound map[int32][]firewall.InboundPort
 
 	v6Available bool
 
@@ -192,14 +196,59 @@ func (f *DarwinFirewall) RemoveTunnelBypasses(iface string) error {
 	return f.reconcileLocked()
 }
 
-func (f *DarwinFirewall) SetTunnelPort(port uint16) error {
+// SetProxyPort passes the UDP port a proxy tunnel's WireGuard socket is bound to.
+// Port 0 removes it. Ports survive Disable, as they belong to running tunnels.
+func (f *DarwinFirewall) SetProxyPort(handle int32, port uint16) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.listenPort = port
+	if port == 0 {
+		if _, ok := f.proxyPorts[handle]; !ok {
+			return nil
+		}
+		delete(f.proxyPorts, handle)
+	} else {
+		if f.proxyPorts == nil {
+			f.proxyPorts = make(map[int32]uint16)
+		}
+		f.proxyPorts[handle] = port
+	}
 	if !f.IsEnabled() {
 		return nil
 	}
 	return f.reconcileLocked()
+}
+
+// SetProxyInbound opens a proxy tunnel's listeners to the local network. Nil removes them.
+// They survive Disable, as they belong to running tunnels.
+func (f *DarwinFirewall) SetProxyInbound(handle int32, ports []firewall.InboundPort) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(ports) == 0 {
+		if _, ok := f.proxyInbound[handle]; !ok {
+			return nil
+		}
+		delete(f.proxyInbound, handle)
+	} else {
+		if f.proxyInbound == nil {
+			f.proxyInbound = make(map[int32][]firewall.InboundPort)
+		}
+		f.proxyInbound[handle] = slices.Clone(ports)
+	}
+	if !f.IsEnabled() {
+		return nil
+	}
+	return f.reconcileLocked()
+}
+
+func (f *DarwinFirewall) proxyPortList() []uint16 {
+	var out []uint16
+	for _, p := range f.proxyPorts {
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (f *DarwinFirewall) UpdatePermittedRoutes(routes []netip.Prefix) error {
@@ -257,14 +306,13 @@ func (f *DarwinFirewall) Disable() error {
 	defer f.mu.Unlock()
 	prev4, prev6 := f.tunnelReqV4.Load(), f.tunnelReqV6.Load()
 	prevPersist := f.persistKillSwitch.Load()
-	prevTun, prevPort := f.tunName, f.listenPort
+	prevTun := f.tunName
 	prevPeer := f.peerPass
 	prevExcepts := f.tunnelExcepts
 	f.tunnelReqV4.Store(false)
 	f.tunnelReqV6.Store(false)
 	f.persistKillSwitch.Store(false)
 	f.tunName = ""
-	f.listenPort = 0
 	f.peerPass = nil
 	f.tunnelExcepts = nil
 	if err := f.reconcileLocked(); err != nil {
@@ -273,7 +321,6 @@ func (f *DarwinFirewall) Disable() error {
 		f.tunnelReqV6.Store(prev6)
 		f.persistKillSwitch.Store(prevPersist)
 		f.tunName = prevTun
-		f.listenPort = prevPort
 		f.peerPass = prevPeer
 		return err
 	}
@@ -472,6 +519,10 @@ func (f *DarwinFirewall) buildRules(wantV4, wantV6 bool) string {
 	writeTable(&b, "wgtunnel_pass", pass)
 	peers := prefixTable(f.peerPass)
 	writeTable(&b, "wgtunnel_peers", peers)
+	inbound := firewall.InboundPortList(f.proxyInbound)
+	if len(inbound) > 0 {
+		writeTable(&b, "wgtunnel_lan", prefixTable(firewall.LocalSources))
+	}
 
 	// flags any picks up TCP mid-stream. With the default S/SA, a connection
 	// opened while pf was off has no state and gets dropped.
@@ -494,8 +545,9 @@ func (f *DarwinFirewall) buildRules(wantV4, wantV6 bool) string {
 	// that mark, so it only counts from root, which the daemon runs as.
 	fmt.Fprintf(&b, "pass out quick proto { tcp udp } all tos 0x%02x user root flags any\n", mark.DarwinBootstrapTOS)
 
-	b.WriteString("pass out quick proto udp from port 68 to port 67\n")
-	b.WriteString("pass in quick proto udp from port 67 to port 68\n")
+	// Root only, as macOS lets any app bind port 68. The DHCP client runs as root.
+	b.WriteString("pass out quick proto udp from port 68 to port 67 user root\n")
+	b.WriteString("pass in quick proto udp from port 67 to port 68 user root\n")
 
 	if wantV6 {
 		// NDP: router solicit/advert, neighbor solicit/advert, redirect (RFC 4861 types
@@ -503,9 +555,15 @@ func (f *DarwinFirewall) buildRules(wantV4, wantV6 bool) string {
 		// a syntax error that rejects the whole anchor and leaves no kill switch at all.
 		b.WriteString("pass quick inet6 proto 58 icmp6-type { 133, 134, 135, 136, 137 }\n")
 	}
-	if f.listenPort != 0 {
-		fmt.Fprintf(&b, "pass in quick proto udp to port %d\n", f.listenPort)
-		fmt.Fprintf(&b, "pass out quick proto udp from port %d\n", f.listenPort)
+	// Root only, so another app can't use the port while ours isn't holding it. Inbound state
+	// would otherwise pass that app's replies too.
+	for _, port := range f.proxyPortList() {
+		fmt.Fprintf(&b, "pass in quick proto udp to port %d user root\n", port)
+		fmt.Fprintf(&b, "pass out quick proto udp from port %d user root\n", port)
+	}
+	// Local devices may connect to proxies bound to a network address. The state passes the replies.
+	for _, p := range inbound {
+		fmt.Fprintf(&b, "pass in quick proto %s from <wgtunnel_lan> to port %d flags any\n", p.Proto, p.Port)
 	}
 	if len(pass) > 0 {
 		b.WriteString("pass in quick from <wgtunnel_pass> to any flags any\n")
@@ -516,7 +574,7 @@ func (f *DarwinFirewall) buildRules(wantV4, wantV6 bool) string {
 	// or, for a server on the LAN, through the local networks allowed above.
 	if len(peers) > 0 {
 		b.WriteString("pass out quick proto udp from any to <wgtunnel_peers> user root\n")
-		b.WriteString("pass in quick proto udp from <wgtunnel_peers> to any\n")
+		b.WriteString("pass in quick proto udp from <wgtunnel_peers> to any user root\n")
 	}
 	// Outbound return is quick, so it wins over the drop below it. Inbound does
 	// not match "out" and falls through to the drop.
@@ -533,7 +591,8 @@ func (f *DarwinFirewall) buildRules(wantV4, wantV6 bool) string {
 
 // keepLocked describes the traffic the anchor passes, for the state kill.
 func (f *DarwinFirewall) keepLocked() pfKeep {
-	k := pfKeep{tun: f.tunName, listenPort: f.listenPort, vmIfaces: f.vmIfaces}
+	k := pfKeep{tun: f.tunName, proxyPorts: f.proxyPortList(), vmIfaces: f.vmIfaces}
+	k.inbound = firewall.InboundPortList(f.proxyInbound)
 	k.pass = append(k.pass, f.allowedNets()...)
 	k.peers = append(k.peers, f.peerPass...)
 	if f.tunName != "" {

@@ -57,11 +57,10 @@ type WindowsFirewall struct {
 	blockRulesV4 []*wf.Rule
 	blockRulesV6 []*wf.Rule
 
-	tunRules        []*wf.Rule
-	localAddrRules  []*wf.Rule
-	localNets       []netip.Prefix // allowed local networks, applied whenever blocking
-	tunnelExcepts   []netip.Prefix // the active tunnel's DisallowedIPs, applied with localNets
-	permittedRoutes map[netip.Prefix][]*wf.Rule
+	tunRules       []*wf.Rule
+	localAddrRules []*wf.Rule
+	localNets      []netip.Prefix // allowed local networks, applied whenever blocking
+	tunnelExcepts  []netip.Prefix // the active tunnel's DisallowedIPs, applied with localNets
 
 	// rules an earlier process left in our sublayer, until taken over or removed
 	leftover []wf.RuleID
@@ -149,9 +148,8 @@ var (
 
 func New() (firewall.Firewall, error) {
 	f := &WindowsFirewall{
-		permittedRoutes: make(map[netip.Prefix][]*wf.Rule),
-		tunRules:        make([]*wf.Rule, 0),
-		added:           make(map[wf.RuleID]*wf.Rule),
+		tunRules: make([]*wf.Rule, 0),
+		added:    make(map[wf.RuleID]*wf.Rule),
 	}
 
 	if err := f.createSession(); err != nil {
@@ -245,62 +243,12 @@ func (f *WindowsFirewall) IsAllowLocalNetworksEnabled() bool {
 	return len(f.localNets) > 0
 }
 
-func (f *WindowsFirewall) UpdatePermittedRoutes(newRoutes []netip.Prefix) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	// routes to remove
-	var routesToRemove []netip.Prefix
-	for existing := range f.permittedRoutes {
-		found := false
-		for _, newRoute := range newRoutes {
-			if existing == newRoute {
-				found = true
-				break
-			}
-		}
-		if !found {
-			routesToRemove = append(routesToRemove, existing)
-		}
-	}
-	for _, r := range routesToRemove {
-		rules := f.permittedRoutes[r]
-		if err := f.removeRules(rules); err != nil {
-			log.Error(tag, "Failed to remove permitted route %v: %v", r, err)
-		}
-		delete(f.permittedRoutes, r)
-	}
-
-	// routes to add
-	var routesToAdd []netip.Prefix
-	for _, newRoute := range newRoutes {
-		if _, exists := f.permittedRoutes[newRoute]; !exists {
-			routesToAdd = append(routesToAdd, newRoute)
-		}
-	}
-
-	// add new rules
-	addedByPrefix, err := f.addPermissiveRulesForPrefixes(routesToAdd, "permitted route - ")
-	if err != nil {
-		return err
-	}
-	for prefix, rules := range addedByPrefix {
-		f.permittedRoutes[prefix] = rules
-	}
-
-	log.Debug(tag, "Updated permitted routes: %v", newRoutes)
-	return nil
-}
-
-func (f *WindowsFirewall) BypassTunnel(luid uint64, listenPort uint16) error {
+func (f *WindowsFirewall) BypassTunnel(luid uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.luid = luid
 	if err := f.permitTunInterface(weightDaemonTraffic); err != nil {
 		return fmt.Errorf("permitTunInterface failed: %w", err)
-	}
-	log.Debug(tag, "Bypassing listen port %d", listenPort)
-	if err := f.permitListenPort(weightDaemonTraffic, listenPort); err != nil {
-		return fmt.Errorf("permitListenPort failed: %w", err)
 	}
 	log.Debug(tag, "Tunnel successfully bypassed")
 	return nil
@@ -477,19 +425,7 @@ func (f *WindowsFirewall) RemoveTunnelRules() error {
 		log.Error(tag, "Failed to remove tun rules: %v", err)
 	}
 
-	permittedCopy := make(map[netip.Prefix][]*wf.Rule, len(f.permittedRoutes))
-	for k, v := range f.permittedRoutes {
-		permittedCopy[k] = v
-	}
-	f.permittedRoutes = make(map[netip.Prefix][]*wf.Rule)
-
-	for prefix, rules := range permittedCopy {
-		if err := f.removeRules(rules); err != nil {
-			log.Error(tag, "Failed to remove permitted route %s: %v", prefix, err)
-		}
-	}
-
-	log.Debug(tag, "Tunnel rules and permitted routes removed")
+	log.Debug(tag, "Tunnel rules removed")
 	return nil
 }
 
@@ -613,7 +549,6 @@ func (f *WindowsFirewall) Disable() error {
 	f.session = nil
 
 	f.tunRules = nil
-	f.permittedRoutes = make(map[netip.Prefix][]*wf.Rule)
 	f.localAddrRules = nil
 	f.leftover = nil
 	f.added = make(map[wf.RuleID]*wf.Rule)
@@ -797,21 +732,6 @@ func (f *WindowsFirewall) permitLoopback(w weight) error {
 	}
 	_, err := f.addRules("on loopback", w, condition, wf.ActionPermit, protocolAll, directionBoth)
 	return err
-}
-
-func (f *WindowsFirewall) permitListenPort(w weight, listenPort uint16) error {
-
-	conditions := []*wf.Match{
-		{Field: wf.FieldIPLocalInterface, Op: wf.MatchTypeEqual, Value: f.luid},
-		{Field: wf.FieldIPProtocol, Op: wf.MatchTypeEqual, Value: wf.IPProtoUDP},
-		{Field: wf.FieldIPLocalPort, Op: wf.MatchTypeEqual, Value: listenPort},
-	}
-	rules, err := f.addRules("WireGuard UDP", w, conditions, wf.ActionPermit, protocolAll, directionInbound)
-	if err != nil {
-		return err
-	}
-	f.tunRules = append(f.tunRules, rules...)
-	return nil
 }
 
 func (f *WindowsFirewall) permitDHCPv6(w weight) error {

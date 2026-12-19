@@ -3,6 +3,7 @@ package com.wgtunnel.backend.service
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -28,6 +29,7 @@ import com.wgtunnel.backend.util.NetworkUtils
 import com.wgtunnel.hevtunnel.HevTunnelConfig
 import com.wgtunnel.hevtunnel.TProxyService
 import com.wgtunnel.parser.Config
+import com.wgtunnel.parser.util.AllowedIpsCalculator
 import java.io.IOException
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -38,8 +40,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntime {
@@ -71,6 +75,7 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
     @Volatile private var loggedHandleFailure = false
 
     @Volatile internal var currentKillSwitchConfig: KillSwitchConfig? = null
+    @Volatile private var currentLocalNetworks: Set<String> = emptySet()
 
     @Volatile var isKillSwitchActive = false
 
@@ -173,8 +178,10 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
 
                 repeat(60) { attempt ->
                     try {
-                        java.net.Socket().use { socket ->
-                            socket.connect(java.net.InetSocketAddress(LOCALHOST, port), 800)
+                        withContext(Dispatchers.IO) {
+                            java.net.Socket().use { socket ->
+                                socket.connect(java.net.InetSocketAddress(LOCALHOST, port), 800)
+                            }
                         }
 
                         log.d {
@@ -198,6 +205,7 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
                         log.d { "HEV bridge started successfully, exiting coroutine" }
                         return@launch // safe to exit as hev handles own threading internally
                     } catch (e: Exception) {
+                        ensureActive()
                         log.w(e) { "SOCKS5 connect failed (attempt ${attempt + 1})" }
                         if (attempt % 5 == 0) {
                             log.d { "SOCKS5 not ready yet, retrying..." }
@@ -207,6 +215,7 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
                 }
                 log.e { "Timed out waiting for SOCKS5 proxy to be ready" }
             } catch (e: Exception) {
+                ensureActive()
                 log.e(e) { "Failed to start HEV bridge" }
             } finally {
                 TrafficStats.clearThreadStatsTag()
@@ -237,6 +246,7 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
         hevBridgeFd?.close()
         hevBridgeFd = null
         currentKillSwitchConfig = null
+        currentLocalNetworks = emptySet()
         isKillSwitchActive = false
         if (vpnTunFd == null) {
             stopVpnNetworkPoll()
@@ -245,10 +255,14 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
         }
     }
 
-    suspend fun setKillSwitch(config: KillSwitchConfig?) {
+    suspend fun setKillSwitch(config: KillSwitchConfig?, localNetworks: Set<String>) {
         if (config == null) return disableKillSwitch()
 
-        if (hevBridgeFd != null && currentKillSwitchConfig == config) {
+        if (
+            hevBridgeFd != null &&
+                currentKillSwitchConfig == config &&
+                currentLocalNetworks == localNetworks
+        ) {
             log.d { "Kill Switch already active with identical config, skipping" }
             return
         }
@@ -266,19 +280,16 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
                     setConfigureIntent(intent)
                     addAddress(IPV4_INTERFACE_ADDRESS, 32)
                     if (config.dualStack) addAddress(IPV6_INTERFACE_ADDRESS, 128)
-                    if (config.allowedIps.isEmpty()) {
-                        addRoute(IPV4_DEFAULT_ROUTE, 0)
-                    } else {
-                        config.allowedIps.forEach { net ->
-                            log.d { "Adding allowedIp to kill switch: $net" }
-                            val (address, prefix) = NetworkUtils.parseInetNetwork(net)
-                            addRoute(address, prefix)
+                    // Everything except the allowed local networks, built as the complement as
+                    // excludeRoute needs Android 13
+                    AllowedIpsCalculator.subtract(AllowedIpsCalculator.ALL_IPS, localNetworks)
+                        .forEach { net ->
+                            val (hostAddress, prefixLength) = NetworkUtils.parseInetNetwork(net)
+                            addRoute(hostAddress, prefixLength)
                         }
-                    }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         setMetered(config.metered)
                     }
-                    addRoute(IPV6_DEFAULT_ROUTE, 0)
                     setMtu(DEFAULT_MTU)
                     addDnsServer(TunnelDnsConfig.FAKE_DNS_V4)
                     if (config.dualStack) addDnsServer(TunnelDnsConfig.FAKE_DNS_V6)
@@ -289,7 +300,7 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
 
         log.d {
             "Kill switch TUN replaced (dualStack=${config.dualStack}, metered=${config.metered}, " +
-                "allowedIps=${config.allowedIps.size}); rebinding HEV to the new fd"
+                "localNetworks=${localNetworks.size}); rebinding HEV to the new fd"
         }
         val oldFd = hevBridgeFd
         // HEV is bound to the previous VpnService fd. Stop the native bridge
@@ -299,6 +310,7 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
         hevBridgeFd = newFd
         isKillSwitchActive = true
         currentKillSwitchConfig = config
+        currentLocalNetworks = localNetworks
         rebindHevSocks5Bridge()
     }
 
@@ -389,9 +401,9 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
 
                     // Only add DNS servers whose family is supported
                     config.`interface`.dns?.let { rawDns ->
-                        val dnsConfig = NetworkUtils.parseDns(rawDns)
+                        (val dnsServers, val searchDomains) = NetworkUtils.parseDns(rawDns)
                         if (!fakeDns)
-                            dnsConfig.dnsServers.forEach { dnsServer ->
+                            dnsServers.forEach { dnsServer ->
                                 val isIpv6 = ':' in dnsServer
                                 if ((isIpv6 && hasIpv6) || (!isIpv6 && hasIpv4)) {
                                     addDnsServer(dnsServer)
@@ -401,7 +413,7 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
                                     }
                                 }
                             }
-                        dnsConfig.searchDomains.forEach { addSearchDomain(it) }
+                        searchDomains.forEach { addSearchDomain(it) }
                     }
                 }
                 .establish()
@@ -430,6 +442,17 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
                     networkCapabilities: NetworkCapabilities,
                 ) {
                     considerVpnNetwork(network, "callback")
+                }
+
+                // Android 14+ can hand a new interface to the current network in place, rather than
+                // bring up a new network. That network is ours again.
+                override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+                    synchronized(this@VpnService) {
+                        if (vpnNetworkCallback !== this) return
+                        if (network != staleVpnNetwork) return
+                        staleVpnNetwork = null
+                    }
+                    considerVpnNetwork(network, "in-place handover")
                 }
 
                 override fun onLost(network: Network) {
@@ -662,13 +685,13 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
     }
 
     private fun rebindHevSocks5Bridge() {
-        val target = hevBridgeTarget ?: return
+        (val port, val password) = hevBridgeTarget ?: return
         if (hevBridgeFd == null) {
             log.w { "Cannot rebind HEV: kill switch fd is missing" }
             return
         }
-        log.d { "Rebinding HEV bridge to new kill switch fd on SOCKS port ${target.port}" }
-        hevBridgeJob = startHevBridge(target.port, target.password)
+        log.d { "Rebinding HEV bridge to new kill switch fd on SOCKS port $port" }
+        hevBridgeJob = startHevBridge(port, password)
     }
 
     override fun bypass(fd: Int): Int {
@@ -703,7 +726,5 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
         private const val IPV4_INTERFACE_ADDRESS = "10.0.0.1"
         private const val IPV6_INTERFACE_ADDRESS = "2001:db8::1"
         const val LOCKDOWN_USERNAME = "local"
-        private const val IPV4_DEFAULT_ROUTE = "0.0.0.0"
-        private const val IPV6_DEFAULT_ROUTE = "::"
     }
 }

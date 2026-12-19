@@ -10,7 +10,7 @@ DESTDIR ?= $(CURDIR)/out
 RESOURCEDIR ?= $(CURDIR)/../../src/jvmMain/resources/natives
 
 # nanotime: Linux/Android CLOCK_BOOTTIME; Darwin mach_continuous_time
-GO_VERSION := 1.27.0
+GO_VERSION := 1.27.5
 GO_DIR := $(BUILDDIR)/go-$(GO_VERSION)
 GRADLE_USER_HOME ?= $(HOME)/.gradle
 PATCHED_GO := GOTOOLCHAIN=local GOROOT="$(GO_DIR)" PATH="$(GO_DIR)/bin:$(PATH)"
@@ -77,10 +77,10 @@ desktop: copy_to_resources
 # Android NDK provides jni.h via --sysroot
 GO_PLATFORM := $(shell uname -s | tr '[:upper:]' '[:lower:]')-$(NDK_GO_ARCH_MAP_$(shell uname -m))
 GO_TARBALL := go$(GO_VERSION).$(GO_PLATFORM).tar.gz
-GO_HASH_darwin-amd64 := d3314e25496e4381d71a5c51d2907e7af655d199f6780b549f015bd85fef4986
-GO_HASH_darwin-arm64 := 90493b3bbd5e10f91d12153198bf1994fd756399b4fec93b49b0c6e2acdeeb3e
-GO_HASH_linux-amd64 := 675c26c449cbb18fc24b74650de1eabbae6e16f64326fd85a283fb3b58280685
-GO_HASH_linux-arm64 := 51798d2c42d0e1c6ed7fd9f48728b4193abac9e8aad6dbac2fe96a81f5909bda
+GO_HASH_darwin-amd64 := 830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597
+GO_HASH_darwin-arm64 := fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0
+GO_HASH_linux-amd64 := 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+GO_HASH_linux-arm64 := 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
 
 android: $(DESTDIR)/libam-go.so
 
