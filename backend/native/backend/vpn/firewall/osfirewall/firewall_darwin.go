@@ -21,10 +21,10 @@ import (
 	"sync/atomic"
 
 	"github.com/wgtunnel/backend/instance"
+	"github.com/wgtunnel/backend/ipstack"
 	"github.com/wgtunnel/backend/log"
 	"github.com/wgtunnel/backend/vpn/firewall"
 	"github.com/wgtunnel/backend/vpn/firewall/mark"
-	"golang.org/x/net/nettest"
 )
 
 const (
@@ -86,7 +86,7 @@ type DarwinFirewall struct {
 
 func New() (firewall.Firewall, error) {
 	useInstanceNames()
-	return &DarwinFirewall{v6Available: nettest.SupportsIPv6(), leftover: anchorHasRules()}, nil
+	return &DarwinFirewall{v6Available: ipstack.IPv6(), leftover: anchorHasRules()}, nil
 }
 
 func (f *DarwinFirewall) HasLeftoverRules() bool {

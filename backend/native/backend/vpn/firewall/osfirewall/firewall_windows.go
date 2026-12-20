@@ -22,9 +22,9 @@ import (
 
 	"github.com/tailscale/wf"
 	"github.com/wgtunnel/backend/instance"
+	"github.com/wgtunnel/backend/ipstack"
 	"github.com/wgtunnel/backend/log"
 	"github.com/wgtunnel/backend/vpn/firewall"
-	"golang.org/x/net/nettest"
 	"golang.org/x/sys/windows"
 )
 
@@ -293,7 +293,7 @@ func (f *WindowsFirewall) reconcile() error {
 			return fmt.Errorf("permitDHCPv4 failed: %w", err)
 		}
 
-		if nettest.SupportsIPv6() {
+		if ipstack.IPv6() {
 			if err := f.permitDHCPv6(weightKnownTraffic); err != nil {
 				return fmt.Errorf("permitDHCPv6 failed: %w", err)
 			}
@@ -476,7 +476,7 @@ func (f *WindowsFirewall) addPermissiveRulesForPrefixes(prefixes []netip.Prefix,
 	addedByPrefix := make(map[netip.Prefix][]*wf.Rule)
 	var partialAdds []netip.Prefix // rollback tracking
 	for _, prefix := range prefixes {
-		if prefix.Addr().Is6() && !nettest.SupportsIPv6() {
+		if prefix.Addr().Is6() && !ipstack.IPv6() {
 			continue
 		}
 		conditions := []*wf.Match{

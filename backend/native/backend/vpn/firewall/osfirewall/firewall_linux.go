@@ -23,10 +23,10 @@ import (
 	"github.com/google/nftables"
 	"github.com/google/nftables/expr"
 	"github.com/wgtunnel/backend/instance"
+	"github.com/wgtunnel/backend/ipstack"
 	"github.com/wgtunnel/backend/log"
 	"github.com/wgtunnel/backend/vpn/firewall"
 	"github.com/wgtunnel/backend/vpn/firewall/mark"
-	"golang.org/x/net/nettest"
 	"golang.org/x/sys/unix"
 )
 
@@ -109,7 +109,7 @@ func New() (firewall.Firewall, error) {
 
 	nft4 := &nftable{Proto: nftables.TableFamilyIPv4}
 
-	supportsV6 := nettest.SupportsIPv6()
+	supportsV6 := ipstack.IPv6()
 
 	var nft6 *nftable
 	if supportsV6 {

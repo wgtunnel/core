@@ -22,13 +22,13 @@ import (
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	"github.com/vishvananda/netlink"
+	"github.com/wgtunnel/backend/ipstack"
 	"github.com/wgtunnel/backend/log"
 	"github.com/wgtunnel/backend/vpn/dns"
 	"github.com/wgtunnel/backend/vpn/firewall"
 	"github.com/wgtunnel/backend/vpn/firewall/mark"
 	"github.com/wgtunnel/backend/vpn/firewall/osfirewall"
 	"github.com/wgtunnel/backend/vpn/router"
-	"golang.org/x/net/nettest"
 	"golang.org/x/sys/unix"
 )
 
@@ -70,7 +70,6 @@ func New(iface string, fw firewall.Firewall, _ tun.Device) (router.Router, error
 	return &linuxRouter{
 		iface:       strings.Clone(iface),
 		fw:          fw.(*osfirewall.LinuxFirewall),
-		v6Available: nettest.SupportsIPv6(),
 		policyRules: make(map[int][]*netlink.Rule),
 		ctx:         ctx,
 		cancel:      cancel,
@@ -94,6 +93,8 @@ func (r *linuxRouter) Set(c *router.Config) error {
 	if err := netlink.LinkSetUp(link); err != nil {
 		return fmt.Errorf("set link up: %w", err)
 	}
+
+	r.v6Available = ipstack.IPv6() && !linkIPv6Disabled(r.iface)
 
 	if err := r.syncFirewallState(newC); err != nil {
 		return err
@@ -179,7 +180,8 @@ func (r *linuxRouter) cleanupPreviousState(link netlink.Link, newC, prevC *route
 	for _, a := range prevC.TunnelAddrs {
 		if !slices.Contains(newC.TunnelAddrs, a) {
 			ipnet := prefixToIPNet(a)
-			if err := netlink.AddrDel(link, &netlink.Addr{IPNet: ipnet}); err != nil {
+			// Not there when it was skipped, as IPv6 is without an IPv6 stack
+			if err := netlink.AddrDel(link, &netlink.Addr{IPNet: ipnet}); err != nil && !errors.Is(err, unix.EADDRNOTAVAIL) {
 				log.Error(tag, "del addr %v: %v", a, err)
 			}
 		}
@@ -765,4 +767,14 @@ func (r *linuxRouter) sweepPolicyRules(fam int, match func(netlink.Rule) bool) {
 		}
 		log.Debug(tag, "Deleted leftover policy rule fam %d prio %d table %d", fam, rule.Priority, rule.Table)
 	}
+}
+
+// linkIPv6Disabled reports whether IPv6 is turned off on this interface by sysctl, where an
+// IPv6 address can't be added. The tunnel then runs without IPv6, as on a host without it.
+func linkIPv6Disabled(iface string) bool {
+	b, err := os.ReadFile("/proc/sys/net/ipv6/conf/" + iface + "/disable_ipv6")
+	if err != nil {
+		return true
+	}
+	return strings.TrimSpace(string(b)) == "1"
 }

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+	"github.com/wgtunnel/backend/ipstack"
 	"github.com/wgtunnel/backend/log"
 	"github.com/wgtunnel/backend/network"
 	"github.com/wgtunnel/backend/util"
@@ -29,7 +30,6 @@ import (
 	"github.com/wgtunnel/backend/vpn/firewall"
 	"github.com/wgtunnel/backend/vpn/firewall/osfirewall"
 	"github.com/wgtunnel/backend/vpn/router"
-	"golang.org/x/net/nettest"
 	"golang.org/x/sys/unix"
 )
 
@@ -91,7 +91,7 @@ func New(iface string, fw firewall.Firewall, tunnel tun.Device) (router.Router, 
 	r := &darwinRouter{
 		iface:       name,
 		fw:          fw.(*osfirewall.DarwinFirewall),
-		v6Available: nettest.SupportsIPv6(),
+		v6Available: ipstack.IPv6(),
 		installed:   make(map[netip.Prefix]struct{}),
 		displaced:   make(map[netip.Prefix]darwinNetRoute),
 		skipped:     make(map[netip.Prefix]struct{}),
