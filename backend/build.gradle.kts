@@ -60,6 +60,7 @@ kotlin {
             implementation(libs.ipaddress)
         }
         jvmMain.dependencies { implementation(libs.nucleus.core.runtime) }
+        commonTest.dependencies { implementation(kotlin("test")) }
     }
 }
 
