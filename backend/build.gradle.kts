@@ -42,6 +42,7 @@ kotlin {
         androidMain.dependencies {
             implementation(project(":hevtunnel"))
             implementation(project(":backend-android-jni"))
+            implementation(libs.androidx.core.ktx)
             implementation(libs.androidx.lifecycle.service)
             implementation(libs.libsu)
         }
