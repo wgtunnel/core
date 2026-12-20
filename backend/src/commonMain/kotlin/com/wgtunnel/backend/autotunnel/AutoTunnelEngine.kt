@@ -22,14 +22,14 @@ class AutoTunnelEngine {
     }
 
     private fun decide(state: AutoTunnelSnapshot): InternalDecision {
-        val network = state.network
-        val policy = state.policy
+        (val type, val hasUsableNetwork, val captivePortal) = state.network
+        (val isStopOnNoInternetEnabled, val disableTunnelOnCaptivePortal, val respectOtherVpn) =
+            state.policy
         val activeTunnelIds = state.activeTunnelIds
 
-        val isOnCaptivePortalWifi =
-            network.type == AutoTunnelNetworkType.WIFI && network.captivePortal
+        val isOnCaptivePortalWifi = type == AutoTunnelNetworkType.WIFI && captivePortal
 
-        if (isOnCaptivePortalWifi && policy.disableTunnelOnCaptivePortal) {
+        if (isOnCaptivePortalWifi && disableTunnelOnCaptivePortal) {
             return if (activeTunnelIds.isNotEmpty()) {
                 InternalDecision.Sync(start = emptySet(), stop = activeTunnelIds)
             } else {
@@ -37,8 +37,8 @@ class AutoTunnelEngine {
             }
         }
 
-        if (!network.hasUsableNetwork) {
-            return if (policy.isStopOnNoInternetEnabled) {
+        if (!hasUsableNetwork) {
+            return if (isStopOnNoInternetEnabled) {
                 InternalDecision.StopDueToNoInternet
             } else {
                 InternalDecision.None
@@ -46,8 +46,13 @@ class AutoTunnelEngine {
         }
 
         val desiredTunnels = resolveDesiredTunnels(state).map { it.id }.toSet()
-        val toStart = desiredTunnels - activeTunnelIds
+        var toStart = desiredTunnels - activeTunnelIds
         val toStop = activeTunnelIds - desiredTunnels
+
+        if (toStart.isNotEmpty() && respectOtherVpn && state.otherVpnActive) {
+            log.i { "Another VPN is connected, holding off starting $toStart" }
+            toStart = emptySet()
+        }
 
         if (toStart.isEmpty() && toStop.isEmpty()) {
             return InternalDecision.None
@@ -58,30 +63,36 @@ class AutoTunnelEngine {
 
     private fun resolveDesiredTunnels(state: AutoTunnelSnapshot): List<AutoTunnelTunnel> {
         val network = state.network
-        val policy = state.policy
+        (
+            val isTunnelOnWifiEnabled,
+            val isTunnelOnEthernetEnabled,
+            val isTunnelOnMobileDataEnabled) =
+            state.policy
 
-        return when {
-            network.type == AutoTunnelNetworkType.ETHERNET && policy.isTunnelOnEthernetEnabled ->
+        return when (network.type) {
+            AutoTunnelNetworkType.ETHERNET if isTunnelOnEthernetEnabled ->
                 listOfNotNull(
                     state.tunnels.firstOrNull { it.isEthernetTunnel } ?: defaultTunnel(state),
                 )
-            network.type == AutoTunnelNetworkType.CELLULAR && policy.isTunnelOnMobileDataEnabled ->
+
+            AutoTunnelNetworkType.CELLULAR if isTunnelOnMobileDataEnabled ->
                 listOfNotNull(
                     state.tunnels.firstOrNull { it.isMobileDataTunnel } ?: defaultTunnel(state),
                 )
-            network.type == AutoTunnelNetworkType.WIFI &&
-                policy.isTunnelOnWifiEnabled &&
-                !isWifiTrusted(state) -> findPreferredWifiTunnel(state)
+
+            AutoTunnelNetworkType.WIFI if isTunnelOnWifiEnabled && !isWifiTrusted(state) ->
+                findPreferredWifiTunnel(state)
+
             else -> emptyList()
         }
     }
 
     private fun findPreferredWifiTunnel(state: AutoTunnelSnapshot): List<AutoTunnelTunnel> {
-        val network = state.network
+        (val ssid, val bssid) = state.network
         val wildcardsEnabled = state.policy.isWildcardsEnabled
 
         val exactBssidMatches =
-            state.tunnels.filter { tunnel -> tunnel.tunnelBssids.contains(network.bssid) }
+            state.tunnels.filter { tunnel -> tunnel.tunnelBssids.contains(bssid) }
         if (exactBssidMatches.isNotEmpty()) {
             val firstMatch = exactBssidMatches.first()
             log.i { "Starting tunnel ${firstMatch.name} for exact BSSID match" }
@@ -89,7 +100,7 @@ class AutoTunnelEngine {
         }
 
         val exactSsidMatches =
-            state.tunnels.filter { tunnel -> tunnel.tunnelNetworks.contains(network.ssid) }
+            state.tunnels.filter { tunnel -> tunnel.tunnelNetworks.contains(ssid) }
         if (exactSsidMatches.isNotEmpty()) {
             val firstMatch = exactSsidMatches.first()
             log.i { "Starting tunnel ${firstMatch.name} for exact SSID match" }
@@ -100,7 +111,7 @@ class AutoTunnelEngine {
             val bestBssidMatch =
                 findBestWildcardMatchStartTunnel(
                     tunnels = state.tunnels,
-                    value = network.bssid,
+                    value = bssid,
                     getPatterns = { it.tunnelBssids },
                 )
             if (bestBssidMatch != null) {
@@ -113,7 +124,7 @@ class AutoTunnelEngine {
             val bestSsidMatch =
                 findBestWildcardMatchStartTunnel(
                     tunnels = state.tunnels,
-                    value = network.ssid,
+                    value = ssid,
                     getPatterns = { it.tunnelNetworks },
                 )
             if (bestSsidMatch != null) {
@@ -151,19 +162,19 @@ class AutoTunnelEngine {
     }
 
     private fun isWifiTrusted(state: AutoTunnelSnapshot): Boolean {
-        val network = state.network
-        val policy = state.policy
+        (val ssid, val bssid) = state.network
+        (val isWildcardsEnabled, val trustedNetworkSsids, val trustedNetworkBssids) = state.policy
         val ssidTrusted =
             matchesTrusted(
-                value = network.ssid,
-                trustedList = policy.trustedNetworkSsids,
-                wildcardsEnabled = policy.isWildcardsEnabled,
+                value = ssid,
+                trustedList = trustedNetworkSsids,
+                wildcardsEnabled = isWildcardsEnabled,
             )
         val bssidTrusted =
             matchesTrusted(
-                value = network.bssid,
-                trustedList = policy.trustedNetworkBssids,
-                wildcardsEnabled = policy.isWildcardsEnabled,
+                value = bssid,
+                trustedList = trustedNetworkBssids,
+                wildcardsEnabled = isWildcardsEnabled,
             )
         return ssidTrusted || bssidTrusted
     }

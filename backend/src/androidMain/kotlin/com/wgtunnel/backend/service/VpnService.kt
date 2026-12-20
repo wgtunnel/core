@@ -109,7 +109,7 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
     }
 
     override fun onRevoke() {
-        log.w { "VPN revoked by user via system settings" }
+        log.w { "VPN revoked, by the user or by another VPN app" }
         RuntimeManager.alwaysOnCallback?.onVpnRevoked()
         BypassSocket.setSocketProtector(null)
         disableKillSwitch()

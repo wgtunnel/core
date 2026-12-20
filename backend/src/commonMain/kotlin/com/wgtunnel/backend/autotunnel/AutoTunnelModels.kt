@@ -37,6 +37,8 @@ data class AutoTunnelPolicy(
     val trustedNetworkBssids: List<String> = emptyList(),
     // How long a Wi-Fi must stay connected before auto tunnel stops tunnels for it
     val wifiStopDelay: Duration = Duration.ZERO,
+    // Hold off starting tunnels while another app's VPN is connected, and start once it disconnects
+    val respectOtherVpn: Boolean = false,
 )
 
 data class AutoTunnelTunnel(
@@ -54,6 +56,9 @@ data class AutoTunnelSnapshot(
     val policy: AutoTunnelPolicy = AutoTunnelPolicy(),
     val tunnels: List<AutoTunnelTunnel> = emptyList(),
     val activeTunnelIds: Set<Long> = emptySet(),
+    // Another app holds the system VPN. Kept out of the network fingerprint, so it never clears a
+    // user override
+    val otherVpnActive: Boolean = false,
 )
 
 sealed interface AutoTunnelDecision {
