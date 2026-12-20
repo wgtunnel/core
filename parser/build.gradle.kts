@@ -10,9 +10,6 @@ dependencies {
 
     implementation(libs.kotlinx.serialization.core)
 
-    implementation(libs.crypto.rand)
-
-    implementation(libs.kotlinx.datetime)
     implementation(libs.commons.validator)
     implementation(libs.ipaddress)
 }

@@ -44,7 +44,6 @@ kotlin {
             implementation(project(":backend-android-jni"))
             implementation(libs.androidx.lifecycle.service)
             implementation(libs.libsu)
-            implementation(libs.androidx.appcompat)
         }
         commonMain.dependencies {
             api(project(":parser"))
