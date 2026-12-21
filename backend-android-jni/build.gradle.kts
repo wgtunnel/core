@@ -45,8 +45,6 @@ android {
     }
 }
 
-
-
 tasks.named<Delete>("clean") {
     delete(layout.projectDirectory.dir("src/main/jniLibs"))
     delete(layout.projectDirectory.dir(".cxx"))

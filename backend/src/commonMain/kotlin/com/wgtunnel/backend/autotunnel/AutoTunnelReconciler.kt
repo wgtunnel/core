@@ -1,7 +1,9 @@
 package com.wgtunnel.backend.autotunnel
 
 import co.touchlab.kermit.Logger
+import com.wgtunnel.backend.state.ActiveTunnel
 import com.wgtunnel.backend.state.BackendStatus
+import com.wgtunnel.backend.state.RecoveryStage
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -52,6 +54,12 @@ interface AutoTunnelHost {
  * host's lock, reads the latest inputs and the live running set, acts, and repeats until the engine
  * has nothing left to do. Rapid network changes collapse into one pass against the newest state,
  * and the end state is always the engine's decision for the latest inputs.
+ *
+ * For failover, a tunnel whose recovery reaches the stage its owner's settings ask for, or a
+ * fallback that doesn't handshake within [trialWindow] or won't start, counts as failed until the
+ * network changes or its internet comes back, and the engine moves on to the next candidate.
+ * Nothing counts as failed while the user overrides, a VPN revoke is pending, or the network is
+ * unusable.
  */
 class AutoTunnelReconciler(
     private val scope: CoroutineScope,
@@ -62,6 +70,7 @@ class AutoTunnelReconciler(
     private val noInternetGrace: Duration = 10.seconds,
     private val retryDelay: Duration = 400.milliseconds,
     private val revokeSettle: Duration = 1500.milliseconds,
+    private val trialWindow: Duration = 15.seconds,
     private val timeSource: TimeSource = TimeSource.Monotonic,
 ) {
     private val log = Logger.withTag("AutoTunnelReconciler")
@@ -76,6 +85,7 @@ class AutoTunnelReconciler(
     private var noInternetJob: Job? = null
     private var wifiStopJob: Job? = null
     private var revokeJob: Job? = null
+    private var trialJob: Job? = null
     private val wake = MutableStateFlow(0)
 
     @Volatile private var latest: AutoTunnelSnapshot? = null
@@ -86,8 +96,33 @@ class AutoTunnelReconciler(
     private var revokeNetworkKey: String? = null
     private var lastNetworkKey: String? = null
     // Last connected network, so dropping to no network and back to it keeps the user override
-    private var lastConnectedKey: String? = null
+    @Volatile private var lastConnectedKey: String? = null
+
+    /**
+     * Tunnels found unreachable on [networkKey], and fallbacks on trial with when they started.
+     * Ignored once the connected network changes, so a pass racing a network change can't carry
+     * them over.
+     */
+    private data class Failover(
+        val networkKey: String?,
+        val failed: Set<Long> = emptySet(),
+        val trials: Map<Long, TimeMark> = emptyMap(),
+        // Fallbacks that failed to start, also in failed
+        val broken: Set<Long> = emptySet(),
+        // Bumped when internet comes back on the same network, which also clears these
+        val regain: Int = 0,
+    )
+
+    @Volatile private var failover = Failover(networkKey = null)
     private var networkSince: TimeMark = timeSource.markNow()
+    // When the network last became usable. A trial only counts time online, so a fallback that
+    // started before a drop gets its full window once the network is back.
+    @Volatile private var usableSince: TimeMark = timeSource.markNow()
+    private var wasUsable = false
+    // Internet coming back on the same network, like a home ISP outage ending
+    @Volatile private var regainEpoch = 0
+    private var wasValidated = false
+    private var validatedKey: String? = null
     private var settled = false
 
     // Inputs we stopped retrying for. Our own failed starts pulse the running set, which would
@@ -101,8 +136,12 @@ class AutoTunnelReconciler(
         hasUserOverride = false
         lastNetworkKey = null
         lastConnectedKey = null
+        wasUsable = false
+        wasValidated = false
+        validatedKey = null
         settled = false
         gaveUpOn = null
+        failover = Failover(networkKey = null)
         job = scope.launch {
             combine(
                     inputs.onEach {
@@ -110,7 +149,7 @@ class AutoTunnelReconciler(
                         if (revokePending && it.otherVpnActive) otherVpnSeenSinceRevoke = true
                         updateFingerprint(it)
                     },
-                    status.map { it.activeTunnels.keys }.distinctUntilChanged(),
+                    status.map { it.failoverKey() }.distinctUntilChanged(),
                     wake,
                 ) { _, _, _ ->
                 }
@@ -131,6 +170,8 @@ class AutoTunnelReconciler(
         cancelNoInternetStop()
         cancelWifiStopWait()
         cancelRevokeWait()
+        trialJob?.cancel()
+        trialJob = null
     }
 
     fun notifyUserOverride() {
@@ -184,7 +225,12 @@ class AutoTunnelReconciler(
                         log.w {
                             "No progress after $stalled attempts, waiting for inputs to change"
                         }
-                        gaveUpOn = latest
+                        gaveUpOn =
+                            latest?.copy(
+                                failedTunnelIds = currentFailover().failed,
+                                brokenTunnelIds = currentFailover().broken,
+                                killSwitchEnabled = status.value.killSwitch.enabled,
+                            )
                         return
                     }
                     delay(retryDelay)
@@ -198,13 +244,21 @@ class AutoTunnelReconciler(
         val snapshot = latest ?: return Pass.Settled
         if (revokePending) return Pass.Settled
         if (hasUserOverride) return Pass.Settled
+
+        val status = status.value
+        val state =
+            snapshot.copy(
+                failedTunnelIds = markFailures(snapshot, status),
+                brokenTunnelIds = currentFailover().broken,
+                killSwitchEnabled = status.killSwitch.enabled,
+            )
         if (gaveUpOn != null) {
-            if (gaveUpOn == snapshot) return Pass.Settled
+            if (gaveUpOn == state) return Pass.Settled
             gaveUpOn = null
         }
 
         val before = activeTunnelIds()
-        return when (val decision = engine.evaluate(snapshot.copy(activeTunnelIds = before))) {
+        return when (val decision = engine.evaluate(state.copy(activeTunnelIds = before))) {
             AutoTunnelDecision.DoNothing -> Pass.Settled
             AutoTunnelDecision.StopAllDueToNoInternet -> {
                 scheduleNoInternetStop()
@@ -220,7 +274,12 @@ class AutoTunnelReconciler(
                 cancelWifiStopWait()
                 log.i { "Reconciling active=$before start=${decision.start} stop=${decision.stop}" }
                 apply(decision, actions)
-                if (activeTunnelIds() != before) Pass.Progressed else Pass.Stalled
+                // A fallback that won't start likely has a broken config, so move on right away
+                val notStarted = decision.trial - activeTunnelIds()
+                if (notStarted.isNotEmpty()) markBroken(notStarted)
+                startTrials(decision.trial)
+                if (activeTunnelIds() != before || notStarted.isNotEmpty()) Pass.Progressed
+                else Pass.Stalled
             }
         }
     }
@@ -246,6 +305,90 @@ class AutoTunnelReconciler(
         }
     }
 
+    private fun currentFailover(): Failover =
+        failover.takeIf { it.networkKey == lastConnectedKey && it.regain == regainEpoch }
+            ?: Failover(lastConnectedKey, regain = regainEpoch)
+
+    private fun markBroken(ids: Set<Long>) {
+        log.w { "Tunnel(s) $ids failed to start, counting as unreachable here" }
+        val current = currentFailover()
+        failover =
+            current.copy(
+                failed = current.failed + ids,
+                broken = current.broken + ids,
+                trials = current.trials - ids,
+            )
+    }
+
+    /**
+     * Adds the candidates that failed since the last pass to the failed set, and returns it. Only
+     * the candidates of the tunnel mapped here count, judged by that tunnel's settings.
+     */
+    private fun markFailures(snapshot: AutoTunnelSnapshot, status: BackendStatus): Set<Long> {
+        var current = currentFailover()
+        val candidates = engine.candidates(snapshot)
+        if (candidates != null && snapshot.network.hasUsableNetwork) {
+            (val onUnreachable, val failoverTiming) = candidates.owner
+            val needed =
+                when (failoverTiming) {
+                    FailoverTiming.RightAway -> RecoveryStage.TimerElapsed
+                    FailoverTiming.AfterRecovery -> RecoveryStage.PassExhausted
+                }
+            val acts =
+                when (onUnreachable) {
+                    UnreachableAction.KeepRetrying -> false
+                    UnreachableAction.Stop -> !status.killSwitch.enabled
+                    UnreachableAction.FallBack -> true
+                }
+            for (id in candidates.ids) {
+                val tunnel = status.activeTunnels[id.toInt()] ?: continue
+                if (id in current.failed) continue
+                val trialStart = current.trials[id]
+                if (trialStart != null && tunnel.isTransportHealthy()) {
+                    current = current.copy(trials = current.trials - id)
+                }
+                if (!acts) continue
+                val reason = failureReason(tunnel, needed, current.trials[id]) ?: continue
+                log.w { "Tunnel ${tunnel.tunnel?.name ?: id} unreachable here: $reason" }
+                current = current.copy(failed = current.failed + id, trials = current.trials - id)
+            }
+        }
+        failover = current
+        return current.failed
+    }
+
+    private fun failureReason(
+        tunnel: ActiveTunnel,
+        needed: RecoveryStage,
+        trialStart: TimeMark?,
+    ): String? =
+        when {
+            tunnel.recoveryStage >= needed -> "recovery stage ${tunnel.recoveryStage}"
+            trialStart != null &&
+                minOf(trialStart.elapsedNow(), usableSince.elapsedNow()) >= trialWindow ->
+                "no handshake within $trialWindow"
+            else -> null
+        }
+
+    // A started fallback gets a short trial, then a pass checks whether it handshook
+    private fun startTrials(ids: Set<Long>) {
+        val started = ids intersect activeTunnelIds()
+        if (started.isEmpty()) return
+        val current = currentFailover()
+        val now = timeSource.markNow()
+        failover = current.copy(trials = current.trials + started.associateWith { now })
+        scheduleTrialCheck()
+    }
+
+    // Runs a pass once a trial's window is up
+    private fun scheduleTrialCheck() {
+        trialJob?.cancel()
+        trialJob = scope.launch {
+            delay(trialWindow)
+            wake.update { it + 1 }
+        }
+    }
+
     private fun activeTunnelIds(): Set<Long> =
         status.value.activeTunnels.keys.map { it.toLong() }.toSet()
 
@@ -266,7 +409,29 @@ class AutoTunnelReconciler(
         ) {
             if (hasUserOverride) log.d { "Network changed, clearing user override" }
             hasUserOverride = false
+            if (failover.failed.isNotEmpty()) {
+                log.i { "Network changed, clearing unreachable tunnels ${failover.failed}" }
+            }
             lastConnectedKey = key
+        }
+        val usable = snapshot.network.hasUsableNetwork
+        if (usable && !wasUsable) {
+            usableSince = timeSource.markNow()
+            if (failover.trials.isNotEmpty()) scheduleTrialCheck()
+        }
+        wasUsable = usable
+        if (snapshot.network.type != AutoTunnelNetworkType.DISCONNECTED) {
+            val validated = snapshot.network.isValidated
+            if (validated && !wasValidated && validatedKey == key) {
+                if (failover.failed.isNotEmpty()) {
+                    log.i {
+                        "Internet back on this network, clearing unreachable tunnels ${failover.failed}"
+                    }
+                }
+                regainEpoch++
+            }
+            wasValidated = validated
+            validatedKey = key
         }
     }
 
@@ -278,9 +443,7 @@ class AutoTunnelReconciler(
             host.exclusively { actions ->
                 (val network, val policy) = latest ?: return@exclusively
                 if (
-                    hasUserOverride ||
-                        network.hasUsableNetwork ||
-                        !policy.isStopOnNoInternetEnabled
+                    hasUserOverride || network.hasUsableNetwork || !policy.isStopOnNoInternetEnabled
                 ) {
                     log.d { "No internet grace expired, nothing to stop" }
                     return@exclusively
@@ -336,6 +499,14 @@ class AutoTunnelReconciler(
     }
 
     private companion object {
+        // What passes react to, like the running tunnels, their failure stages and handshakes, and
+        // the
+        // kill switch, which turns Stop into Keep retrying
+        fun BackendStatus.failoverKey(): Any =
+            activeTunnels.mapValues { [_, tunnel] ->
+                tunnel.recoveryStage to tunnel.isTransportHealthy()
+            } to killSwitch.enabled
+
         const val MAX_PASSES = 8
         const val MAX_STALLED = 3
     }

@@ -19,6 +19,7 @@ data class ActiveTunnel(
     val outerActiveConfig: ActiveConfig? = null,
     val uptime: Long? = null,
     val recoveryAttempts: Int = 0,
+    val recoveryStage: RecoveryStage = RecoveryStage.Idle,
     val lastRecoveryAttemptMs: Long = 0L,
     val lastStatsAtMs: Long = 0L,
     val tunnelDnsConfig: TunnelDnsConfig? = null,

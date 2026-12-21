@@ -13,7 +13,11 @@ class AutoTunnelEngine {
                 if (decision.start.isEmpty() && decision.stop.isEmpty()) {
                     AutoTunnelDecision.DoNothing
                 } else {
-                    AutoTunnelDecision.Sync(start = decision.start, stop = decision.stop)
+                    AutoTunnelDecision.Sync(
+                        start = decision.start,
+                        stop = decision.stop,
+                        trial = decision.trial,
+                    )
                 }
             }
             InternalDecision.None -> AutoTunnelDecision.DoNothing
@@ -31,7 +35,11 @@ class AutoTunnelEngine {
 
         if (isOnCaptivePortalWifi && disableTunnelOnCaptivePortal) {
             return if (activeTunnelIds.isNotEmpty()) {
-                InternalDecision.Sync(start = emptySet(), stop = activeTunnelIds)
+                InternalDecision.Sync(
+                    start = emptySet(),
+                    stop = activeTunnelIds,
+                    trial = emptySet(),
+                )
             } else {
                 InternalDecision.None
             }
@@ -45,7 +53,10 @@ class AutoTunnelEngine {
             }
         }
 
-        val desiredTunnels = resolveDesiredTunnels(state).map { it.id }.toSet()
+        val mapped = resolveMappedTunnel(state)
+        val candidates = mapped?.let { candidatesFor(it.tunnel, state) }
+        val desired = candidates?.let { pick(it, state) }
+        val desiredTunnels = setOfNotNull(desired)
         var toStart = desiredTunnels - activeTunnelIds
         val toStop = activeTunnelIds - desiredTunnels
 
@@ -58,10 +69,70 @@ class AutoTunnelEngine {
             return InternalDecision.None
         }
 
-        return InternalDecision.Sync(start = toStart, stop = toStop)
+        if (mapped != null) {
+            (val id, val name) = mapped.tunnel
+            when {
+                desired == null ->
+                    log.i {
+                        "Tunnel $name unreachable here, stopping until the network changes"
+                    }
+                desired != id ->
+                    log.i {
+                        "Tunnel $name unreachable here, falling back to tunnel $desired"
+                    }
+                toStart.isNotEmpty() -> log.i { "Starting tunnel $name for ${mapped.reason}" }
+            }
+        }
+
+        val trial =
+            if (candidates != null && desired != candidates.owner.id) toStart else emptySet()
+        return InternalDecision.Sync(start = toStart, stop = toStop, trial = trial)
     }
 
-    private fun resolveDesiredTunnels(state: AutoTunnelSnapshot): List<AutoTunnelTunnel> {
+    /**
+     * The tunnel mapped to the current network and its fallbacks, or null when auto tunnel wants no
+     * tunnel here. Ignores whether the network is usable.
+     */
+    fun candidates(state: AutoTunnelSnapshot): AutoTunnelCandidates? =
+        resolveMappedTunnel(state)?.let { candidatesFor(it.tunnel, state) }
+
+    private fun candidatesFor(
+        mapped: AutoTunnelTunnel,
+        state: AutoTunnelSnapshot,
+    ): AutoTunnelCandidates {
+        val owner =
+            if (state.policy.isFallbackEnabled) mapped
+            else mapped.copy(onUnreachable = UnreachableAction.KeepRetrying)
+        return AutoTunnelCandidates(
+            owner = owner,
+            ids =
+                if (owner.onUnreachable == UnreachableAction.FallBack) {
+                    val known = state.tunnels.map { it.id }.toSet()
+                    (listOf(owner.id) + owner.fallbackTunnelIds.filter { it in known }).distinct()
+                } else {
+                    listOf(owner.id)
+                },
+        )
+    }
+
+    // The first candidate that hasn't failed here. When all have failed, the last one is kept so
+    // recovery keeps trying it, or the mapped tunnel if the last one won't start.
+    private fun pick(candidates: AutoTunnelCandidates, state: AutoTunnelSnapshot): Long? {
+        (val id, val onUnreachable) = candidates.owner
+        val failed = state.failedTunnelIds
+        return when (onUnreachable) {
+            UnreachableAction.KeepRetrying -> id
+            UnreachableAction.Stop -> id.takeUnless { it in failed && !state.killSwitchEnabled }
+            UnreachableAction.FallBack ->
+                candidates.ids.firstOrNull { it !in failed }
+                    ?: candidates.ids.last().takeUnless { it in state.brokenTunnelIds }
+                    ?: id
+        }
+    }
+
+    private class Mapped(val tunnel: AutoTunnelTunnel, val reason: String)
+
+    private fun resolveMappedTunnel(state: AutoTunnelSnapshot): Mapped? {
         val network = state.network
         (
             val isTunnelOnWifiEnabled,
@@ -71,70 +142,58 @@ class AutoTunnelEngine {
 
         return when (network.type) {
             AutoTunnelNetworkType.ETHERNET if isTunnelOnEthernetEnabled ->
-                listOfNotNull(
-                    state.tunnels.firstOrNull { it.isEthernetTunnel } ?: defaultTunnel(state),
-                )
+                state.tunnels.firstOrNull { it.isEthernetTunnel }?.let { Mapped(it, "ethernet") }
+                    ?: defaultTunnel(state)
 
             AutoTunnelNetworkType.CELLULAR if isTunnelOnMobileDataEnabled ->
-                listOfNotNull(
-                    state.tunnels.firstOrNull { it.isMobileDataTunnel } ?: defaultTunnel(state),
-                )
+                state.tunnels
+                    .firstOrNull { it.isMobileDataTunnel }
+                    ?.let { Mapped(it, "mobile data") } ?: defaultTunnel(state)
 
             AutoTunnelNetworkType.WIFI if isTunnelOnWifiEnabled && !isWifiTrusted(state) ->
                 findPreferredWifiTunnel(state)
 
-            else -> emptyList()
+            else -> null
         }
     }
 
-    private fun findPreferredWifiTunnel(state: AutoTunnelSnapshot): List<AutoTunnelTunnel> {
+    private fun findPreferredWifiTunnel(state: AutoTunnelSnapshot): Mapped? {
         (val ssid, val bssid) = state.network
         val wildcardsEnabled = state.policy.isWildcardsEnabled
 
-        val exactBssidMatches =
-            state.tunnels.filter { tunnel -> tunnel.tunnelBssids.contains(bssid) }
-        if (exactBssidMatches.isNotEmpty()) {
-            val firstMatch = exactBssidMatches.first()
-            log.i { "Starting tunnel ${firstMatch.name} for exact BSSID match" }
-            return listOf(firstMatch)
-        }
+        state.tunnels
+            .firstOrNull { tunnel -> tunnel.tunnelBssids.contains(bssid) }
+            ?.let {
+                return Mapped(it, "exact BSSID match")
+            }
 
-        val exactSsidMatches =
-            state.tunnels.filter { tunnel -> tunnel.tunnelNetworks.contains(ssid) }
-        if (exactSsidMatches.isNotEmpty()) {
-            val firstMatch = exactSsidMatches.first()
-            log.i { "Starting tunnel ${firstMatch.name} for exact SSID match" }
-            return listOf(firstMatch)
-        }
+        state.tunnels
+            .firstOrNull { tunnel -> tunnel.tunnelNetworks.contains(ssid) }
+            ?.let {
+                return Mapped(it, "exact SSID match")
+            }
 
         if (wildcardsEnabled) {
-            val bestBssidMatch =
-                findBestWildcardMatchStartTunnel(
+            findBestWildcardMatchStartTunnel(
                     tunnels = state.tunnels,
                     value = bssid,
                     getPatterns = { it.tunnelBssids },
                 )
-            if (bestBssidMatch != null) {
-                log.i { "Starting tunnel ${bestBssidMatch.name} for BSSID wildcard match" }
-                return listOf(bestBssidMatch)
-            }
-        }
+                ?.let {
+                    return Mapped(it, "BSSID wildcard match")
+                }
 
-        if (wildcardsEnabled) {
-            val bestSsidMatch =
-                findBestWildcardMatchStartTunnel(
+            findBestWildcardMatchStartTunnel(
                     tunnels = state.tunnels,
                     value = ssid,
                     getPatterns = { it.tunnelNetworks },
                 )
-            if (bestSsidMatch != null) {
-                log.i { "Starting tunnel ${bestSsidMatch.name} for SSID wildcard match" }
-                return listOf(bestSsidMatch)
-            }
+                ?.let {
+                    return Mapped(it, "SSID wildcard match")
+                }
         }
 
-        log.i { "No preferred tunnel match, starting the default or first tunnel" }
-        return listOfNotNull(defaultTunnel(state))
+        return defaultTunnel(state)
     }
 
     private fun findBestWildcardMatchStartTunnel(
@@ -189,12 +248,18 @@ class AutoTunnelEngine {
         return false
     }
 
-    private fun defaultTunnel(state: AutoTunnelSnapshot): AutoTunnelTunnel? {
-        return state.tunnels.firstOrNull { it.isPrimaryTunnel } ?: state.tunnels.firstOrNull()
+    private fun defaultTunnel(state: AutoTunnelSnapshot): Mapped? {
+        state.tunnels
+            .firstOrNull { it.isPrimaryTunnel }
+            ?.let {
+                return Mapped(it, "the default tunnel")
+            }
+        return state.tunnels.firstOrNull()?.let { Mapped(it, "the first tunnel") }
     }
 
     private sealed interface InternalDecision {
-        data class Sync(val start: Set<Long>, val stop: Set<Long>) : InternalDecision
+        data class Sync(val start: Set<Long>, val stop: Set<Long>, val trial: Set<Long>) :
+            InternalDecision
 
         data object None : InternalDecision
 

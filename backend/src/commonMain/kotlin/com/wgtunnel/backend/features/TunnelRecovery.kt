@@ -8,6 +8,7 @@ import com.wgtunnel.backend.event.TunnelEvent
 import com.wgtunnel.backend.model.dns.BootstrapResolution
 import com.wgtunnel.backend.model.dns.DnsBootstrapResult
 import com.wgtunnel.backend.state.ActiveTunnel
+import com.wgtunnel.backend.state.RecoveryStage
 import com.wgtunnel.backend.util.PublicKey
 import com.wgtunnel.backend.util.buildResolvedPeers
 import com.wgtunnel.backend.util.ddnsRecoveryFamily
@@ -52,6 +53,7 @@ internal class TunnelRecovery(
     private val stabilizeWindow: Duration,
     private val host: Host,
     logTag: String = "TunnelRecovery",
+    private val reportsStage: Boolean = true,
 ) {
 
     private val log = Logger.withTag(logTag)
@@ -128,27 +130,27 @@ internal class TunnelRecovery(
             val snapshots =
                 host
                     .observe()
-                    .onEach { snap ->
+                    .onEach { (val activeNetworkKey, val networkValidated, val wakeEpoch) ->
                         val previousWake = lastWake
-                        val woke = previousWake != null && snap.wakeEpoch != previousWake
+                        val woke = previousWake != null && wakeEpoch != previousWake
                         val moved =
                             previousWake != null &&
-                                snap.activeNetworkKey != null &&
-                                snap.activeNetworkKey != lastKey
+                                activeNetworkKey != null &&
+                                activeNetworkKey != lastKey
                         // Internet back on the same network, like cellular coming back into
                         // coverage without the data connection having dropped
                         val regained =
                             previousWake != null &&
                                 !moved &&
-                                snap.activeNetworkKey != null &&
+                                activeNetworkKey != null &&
                                 !lastValidated &&
-                                snap.networkValidated
-                        lastWake = snap.wakeEpoch
-                        snap.activeNetworkKey?.let { lastKey = it }
-                        lastValidated = snap.networkValidated
+                                networkValidated
+                        lastWake = wakeEpoch
+                        activeNetworkKey?.let { lastKey = it }
+                        lastValidated = networkValidated
                         if (woke || moved || regained) {
                             lastSignal.store(TimeSource.Monotonic.markNow())
-                            signals.fetchAndAdd(1)
+                            val _ = signals.fetchAndAdd(1)
                         }
                     }
                     .stateIn(
@@ -172,17 +174,71 @@ internal class TunnelRecovery(
                 snapshots
                     .map { it.recovery }
                     .distinctUntilChanged()
-                    .collect { rec ->
+                    .collect {
+                        (
+                            val seamlessRecovery,
+                            val dynamicDnsRecovery,
+                            val ipv4Fallback,
+                            val ipv6Recovery,
+                            val ipv6Fallback,
+                            val bounceDelaySeconds) ->
                         log.i {
                             "Recovery features for tunnel $tunnelId: " +
-                                "seamless=${rec.seamlessRecovery} " +
-                                "ddns=${rec.dynamicDnsRecovery} " +
-                                "ipv4Fallback=${rec.ipv4Fallback} " +
-                                "ipv6=${rec.ipv6Recovery} " +
-                                "ipv6Fallback=${rec.ipv6Fallback} " +
-                                "bounceDelay=${rec.bounceDelaySeconds}s"
+                                "seamless=$seamlessRecovery " +
+                                "ddns=$dynamicDnsRecovery " +
+                                "ipv4Fallback=$ipv4Fallback " +
+                                "ipv6=$ipv6Recovery " +
+                                "ipv6Fallback=$ipv6Fallback " +
+                                "bounceDelay=${bounceDelaySeconds}s"
                         }
                     }
+            }
+
+            val stage = AtomicReference(RecoveryStage.Idle)
+            var stageTimer: Job? = null
+            // Checks whether the pass's bounce worked
+            var bounceCheck: Job? = null
+            // The DDNS and IP family fallbacks ran in this pass
+            var fallbacksTried = false
+
+            fun publishStage(next: RecoveryStage) {
+                log.i { "Recovery stage for tunnel $tunnelId: $next" }
+                host.updateActiveTunnel { it.copy(recoveryStage = next) }
+            }
+
+            fun resetStage(next: RecoveryStage) {
+                if (!reportsStage) return
+                if (stage.exchange(next) != next) publishStage(next)
+            }
+
+            // Stages only move forward within a pass
+            fun raiseStage(next: RecoveryStage) {
+                if (!reportsStage) return
+                while (true) {
+                    val current = stage.load()
+                    if (current >= next) return
+                    if (stage.compareAndSet(current, next)) {
+                        publishStage(next)
+                        return
+                    }
+                }
+            }
+
+            fun stillFailing() = snapshots.value.shouldKeepFailureRecoveryEpisode
+
+            // Starts a pass as the stage goes back to Recovering and the recovery timer restarts.
+            // The timers are canceled when the episode ends, which Healthy does right away.
+            fun startPass() {
+                fallbacksTried = false
+                stageTimer?.cancel()
+                bounceCheck?.cancel()
+                if (!reportsStage) return
+                resetStage(RecoveryStage.Recovering)
+                val timer = snapshots.value.recovery.bounceDelaySeconds.seconds
+                stageTimer = launch {
+                    delay(timer)
+                    if (stillFailing()) raiseStage(RecoveryStage.TimerElapsed)
+                }
             }
 
             var seamlessRecoveryAttempted = 0
@@ -230,6 +286,7 @@ internal class TunnelRecovery(
                 seamlessRecoveryAttempted = 0
                 exhausted = false
                 ipv6FallbackTried = false
+                startPass()
                 // Only a signal from the last minute earns the short settle
                 fastSettle =
                     lastSignal.load()?.let { it.elapsedNow() < FRESH_SIGNAL_WINDOW } == true
@@ -239,7 +296,9 @@ internal class TunnelRecovery(
             suspend fun awaitBootstrap(): LoopStep {
                 if (!snapshots.value.bootstrapPending) return LoopStep.PROCEED
                 log.d { "Recovery: waiting for bootstrap to finish for tunnel $tunnelId" }
-                snapshots.first { !it.bootstrapPending || !it.shouldKeepFailureRecoveryEpisode }
+                snapshots.first { (val shouldKeepFailureRecoveryEpisode, val bootstrapPending) ->
+                    !bootstrapPending || !shouldKeepFailureRecoveryEpisode
+                }
                 refreshBudget()
                 if (!snapshots.value.shouldKeepFailureRecoveryEpisode) return LoopStep.BREAK_EPISODE
                 // Bootstrap finished while still unhealthy, fall through to a fresh stabilize
@@ -249,7 +308,7 @@ internal class TunnelRecovery(
 
             // DDNS re-resolution, a light IPv4 fallback and a light IPv6 fallback, each behind its
             // own stabilize window. IPv6 goes last so IPv4 has had its fresh DNS attempt first.
-            suspend fun attemptDdnsAndIpv4Fallback(): LoopStep {
+            suspend fun attemptDDNSAndIpv4Fallback(): LoopStep {
                 if (
                     !(snapshots.value.recovery.dynamicDnsRecovery ||
                         willTryIpv4(snapshots.value) ||
@@ -316,9 +375,23 @@ internal class TunnelRecovery(
             // and would spend an attempt for nothing), waits out the bounce window, then
             // performs the bounce if nothing changed in the meantime.
             suspend fun waitForWindowAndBounce(): LoopStep {
-                val beforeBounce = snapshots.value
+                (
+                    val shouldKeepFailureRecoveryEpisode,
+                    val bootstrapPending,
+                    val deviceAwake,
+                    val recovery) =
+                    snapshots.value
                 refreshBudget()
-                if (!beforeBounce.recovery.seamlessRecovery || beforeBounce.bootstrapPending) {
+                if (!recovery.seamlessRecovery || bootstrapPending) {
+                    // With seamless off, the pass is the fallbacks and the recovery timer
+                    if (
+                        !recovery.seamlessRecovery &&
+                            shouldKeepFailureRecoveryEpisode &&
+                            fallbacksTried &&
+                            stage.load() >= RecoveryStage.TimerElapsed
+                    ) {
+                        raiseStage(RecoveryStage.PassExhausted)
+                    }
                     // Seamless disabled or bootstrap pending
                     delay(stabilizeWindow)
                     return LoopStep.CONTINUE_EPISODE
@@ -326,16 +399,22 @@ internal class TunnelRecovery(
 
                 // A bounce while asleep has no network to come up on and would spend an
                 // attempt, so we hold until the device wakes or the episode ends.
-                if (!beforeBounce.deviceAwake) {
+                if (!deviceAwake) {
                     log.d { "Recovery: device asleep, holding bounce for tunnel $tunnelId" }
-                    snapshots.first { it.deviceAwake || !it.shouldKeepFailureRecoveryEpisode }
+                    snapshots.first {
+                        (
+                            val shouldKeepFailureRecoveryEpisode1 =
+                                shouldKeepFailureRecoveryEpisode,
+                            val deviceAwake1 = deviceAwake) ->
+                        deviceAwake1 || !shouldKeepFailureRecoveryEpisode1
+                    }
                     refreshBudget()
                     return LoopStep.CONTINUE_EPISODE
                 }
 
                 if (seamlessRecoveryAttempted >= MAX_SEAMLESS_RECOVERY_RETRIES) {
                     // Out of quick attempts. A wake, unlock, network change or internet coming
-                    // back retries right away. Otherwise retry slowly, as the network can recover
+                    // back retries right away. Otherwise, retry slowly, as the network can recover
                     // without any of those, like cellular coming back into coverage.
                     if (!exhausted) {
                         exhausted = true
@@ -351,23 +430,24 @@ internal class TunnelRecovery(
                         }
                     if (signalled != null) return LoopStep.CONTINUE_EPISODE
 
-                    val ready = snapshots.value
-                    if (!ready.shouldKeepFailureRecoveryEpisode) return LoopStep.BREAK_EPISODE
-                    if (
-                        ready.bootstrapPending ||
-                            !ready.recovery.seamlessRecovery ||
-                            !ready.deviceAwake
-                    ) {
+                    (
+                        val shouldKeepFailureRecoveryEpisode1 = shouldKeepFailureRecoveryEpisode,
+                        val bootstrapPending1 = bootstrapPending,
+                        val deviceAwake1 = deviceAwake,
+                        val recovery1 = recovery) =
+                        snapshots.value
+                    if (!shouldKeepFailureRecoveryEpisode1) return LoopStep.BREAK_EPISODE
+                    if (bootstrapPending1 || !recovery1.seamlessRecovery || !deviceAwake1) {
                         return LoopStep.CONTINUE_EPISODE
                     }
                     log.i { "Recovery: tunnel $tunnelId still failing, retrying" }
-                    if (tryFullTunnelBounce(ready.recovery.dynamicDnsRecovery)) {
+                    if (tryFullTunnelBounce(recovery1.dynamicDnsRecovery)) {
                         lastBounce = TimeSource.Monotonic.markNow()
                     }
                     return LoopStep.PROCEED
                 }
 
-                val configured = beforeBounce.recovery.bounceDelaySeconds.seconds
+                val configured = recovery.bounceDelaySeconds.seconds
                 // The quick settle is for the first bounce after a wake or network change
                 val cooledDown = lastBounce?.elapsedNow()?.let { it > FAST_BOUNCE_COOLDOWN } ?: true
                 val wait =
@@ -380,22 +460,37 @@ internal class TunnelRecovery(
                     withTimeoutOrNull(wait) {
                         snapshots.first { !it.shouldKeepFailureRecoveryEpisode || changedSince() }
                     }
-                val ready = snapshots.value
-                if (!ready.shouldKeepFailureRecoveryEpisode) return LoopStep.BREAK_EPISODE
+                (
+                    val shouldKeepFailureRecoveryEpisode1 = shouldKeepFailureRecoveryEpisode,
+                    val bootstrapPending1 = bootstrapPending,
+                    val deviceAwake1 = deviceAwake,
+                    val recovery1 = recovery) =
+                    snapshots.value
+                if (!shouldKeepFailureRecoveryEpisode1) return LoopStep.BREAK_EPISODE
                 if (interrupted != null) {
                     refreshBudget()
                     return LoopStep.CONTINUE_EPISODE
                 }
-                if (ready.bootstrapPending) return LoopStep.CONTINUE_EPISODE
-                if (!ready.recovery.seamlessRecovery) return LoopStep.CONTINUE_EPISODE
+                if (bootstrapPending1) return LoopStep.CONTINUE_EPISODE
+                if (!recovery1.seamlessRecovery) return LoopStep.CONTINUE_EPISODE
                 // Fell asleep during the wait
-                if (!ready.deviceAwake) return LoopStep.CONTINUE_EPISODE
+                if (!deviceAwake1) return LoopStep.CONTINUE_EPISODE
 
-                val bounced = tryFullTunnelBounce(ready.recovery.dynamicDnsRecovery)
+                val bounced = tryFullTunnelBounce(recovery1.dynamicDnsRecovery)
                 if (bounced) {
                     lastBounce = TimeSource.Monotonic.markNow()
                     if (seamlessRecoveryAttempted < MAX_SEAMLESS_RECOVERY_RETRIES) {
                         seamlessRecoveryAttempted++
+                    }
+                    // The pass's bounce gets a fixed check, apart from the bounce delay, which
+                    // spaces out bounces. Still failing then means every option was tried once.
+                    if (seamlessRecoveryAttempted == 1 && reportsStage) {
+                        bounceCheck?.cancel()
+                        bounceCheck =
+                            this@launch.launch {
+                                delay(BOUNCE_CHECK_WINDOW)
+                                if (stillFailing()) raiseStage(RecoveryStage.PassExhausted)
+                            }
                     }
                     log.i {
                         "Tunnel bounce attempt $seamlessRecoveryAttempted of $MAX_SEAMLESS_RECOVERY_RETRIES"
@@ -413,6 +508,7 @@ internal class TunnelRecovery(
                 snapshots.first { it.shouldArmFailureRecovery }
                 log.i { "Recovery episode started for tunnel $tunnelId" }
                 refreshBudget()
+                startPass()
 
                 // Stay until Healthy (or network unusable), including bounce Down/Starting
                 episode@ while (isActive && snapshots.value.shouldKeepFailureRecoveryEpisode) {
@@ -424,10 +520,10 @@ internal class TunnelRecovery(
                         LoopStep.PROCEED -> Unit
                     }
 
-                    when (attemptDdnsAndIpv4Fallback()) {
+                    when (attemptDDNSAndIpv4Fallback()) {
                         LoopStep.BREAK_EPISODE -> break@episode
                         LoopStep.CONTINUE_EPISODE -> continue@episode
-                        LoopStep.PROCEED -> Unit
+                        LoopStep.PROCEED -> fallbacksTried = true
                     }
 
                     when (waitForWindowAndBounce()) {
@@ -447,6 +543,11 @@ internal class TunnelRecovery(
                 exhausted = false
                 fastSettle = false
                 ipv6FallbackTried = false
+                stageTimer?.cancel()
+                stageTimer = null
+                bounceCheck?.cancel()
+                bounceCheck = null
+                resetStage(RecoveryStage.Idle)
             }
         }
     }
@@ -582,7 +683,7 @@ internal class TunnelRecovery(
         fun ipv6Hosts(dns: Map<PublicKey, DnsBootstrapResult>) =
             activeConfig
                 .findEndpointMismatches(dns, FamilyOverride.PreferIpv6, Ipv6Support.Available)
-                .filter { (key, resolved) -> key in ipv4Peers && resolved.host.startsWith("[") }
+                .filter { [key, resolved] -> key in ipv4Peers && resolved.host.startsWith("[") }
 
         var dns = snap.lastResolvedPeers
         var mismatches = dns?.let(::ipv6Hosts).orEmpty()
@@ -713,10 +814,15 @@ internal class TunnelRecovery(
                     Ipv6UpgradeResult.AlreadyOnIpv6 -> {
                         val key = snap.activeNetworkKey
                         snapshots.first {
-                            it.activeNetworkKey != key ||
-                                !it.transportHealthy ||
-                                !it.recovery.ipv6Recovery ||
-                                it.bootstrapPending
+                            (
+                                val transportHealthy,
+                                val bootstrapPending,
+                                val activeNetworkKey,
+                                val recovery) ->
+                            activeNetworkKey != key ||
+                                !transportHealthy ||
+                                !recovery.ipv6Recovery ||
+                                bootstrapPending
                         }
                     }
                     Ipv6UpgradeResult.Attempted,
@@ -733,7 +839,6 @@ internal class TunnelRecovery(
      * the tunnel healthy while every send fails, which keeps ending episodes before the IPv4
      * fallback runs.
      */
-    @OptIn(ExperimentalAtomicApi::class)
     private fun CoroutineScope.runNoIpv6NetworkJob() {
         launch {
             val snapshots =
@@ -875,6 +980,9 @@ internal class TunnelRecovery(
 
         /** How long a wake or network change still counts as recent */
         val FRESH_SIGNAL_WINDOW = 60.seconds
+
+        /** How long a bounce gets to bring the tunnel back before the pass counts as exhausted */
+        val BOUNCE_CHECK_WINDOW = 15.seconds
 
         /** Retry interval once the quick bounce attempts are used up */
         val EXHAUSTED_RETRY_INTERVAL = 5.minutes

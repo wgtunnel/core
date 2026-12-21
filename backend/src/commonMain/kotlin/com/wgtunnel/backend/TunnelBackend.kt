@@ -1290,6 +1290,8 @@ class TunnelBackend(
                                 TunnelRecovery.TUNNEL_HEALTH_STABILIZE_WINDOW_MILLIS.milliseconds,
                             host = entryRecoveryHost(tunnel, mode, outer),
                             logTag = "TunnelRecovery/entry",
+                            // The exit's recovery reports for the chain, as both share its health
+                            reportsStage = false,
                         )
                         .start(this)
                 }
