@@ -13,6 +13,12 @@ sealed interface TunnelEvent {
 
     data class SeamlessRecoveryAttempted(val tunnelId: Int) : TunnelEvent
 
+    /** Auto tunnel left [fromTunnelId], unreachable on this network, for [toTunnelId]. */
+    data class FailedOver(val fromTunnelId: Int, val toTunnelId: Int) : TunnelEvent
+
+    /** Auto tunnel stopped [tunnelId], unreachable on this network, as its settings ask. */
+    data class StoppedUnreachable(val tunnelId: Int) : TunnelEvent
+
     /** A start failed after start() returned, as the engine starts once bootstrap completes. */
     data class StartFailed(val tunnelId: Int, val error: Throwable) : TunnelEvent
 }

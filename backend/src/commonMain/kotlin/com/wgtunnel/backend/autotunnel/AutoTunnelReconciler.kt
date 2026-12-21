@@ -1,6 +1,7 @@
 package com.wgtunnel.backend.autotunnel
 
 import co.touchlab.kermit.Logger
+import com.wgtunnel.backend.event.TunnelEvent
 import com.wgtunnel.backend.state.ActiveTunnel
 import com.wgtunnel.backend.state.BackendStatus
 import com.wgtunnel.backend.state.RecoveryStage
@@ -45,6 +46,12 @@ interface AutoTunnelHost {
      * flagged its override.
      */
     suspend fun <T> exclusively(block: suspend (TunnelActions) -> T): T
+
+    /**
+     * Tells the app what failover did, [TunnelEvent.FailedOver] or
+     * [TunnelEvent.StoppedUnreachable].
+     */
+    suspend fun emit(event: TunnelEvent) {}
 }
 
 /**
@@ -111,6 +118,8 @@ class AutoTunnelReconciler(
         val broken: Set<Long> = emptySet(),
         // Bumped when internet comes back on the same network, which also clears these
         val regain: Int = 0,
+        // The failed tunnel left behind, announced once a replacement is actually running
+        val leaving: Long? = null,
     )
 
     @Volatile private var failover = Failover(networkKey = null)
@@ -277,6 +286,7 @@ class AutoTunnelReconciler(
                 // A fallback that won't start likely has a broken config, so move on right away
                 val notStarted = decision.trial - activeTunnelIds()
                 if (notStarted.isNotEmpty()) markBroken(notStarted)
+                announce(decision, state.failedTunnelIds)
                 startTrials(decision.trial)
                 if (activeTunnelIds() != before || notStarted.isNotEmpty()) Pass.Progressed
                 else Pass.Stalled
@@ -308,6 +318,32 @@ class AutoTunnelReconciler(
     private fun currentFailover(): Failover =
         failover.takeIf { it.networkKey == lastConnectedKey && it.regain == regainEpoch }
             ?: Failover(lastConnectedKey, regain = regainEpoch)
+
+    /**
+     * Tells the app when a pass leaves a failed tunnel. A switch is announced once its replacement
+     * runs, so fallbacks that won't start are skipped over, and going back to the tunnel itself is
+     * not announced.
+     */
+    private suspend fun announce(decision: AutoTunnelDecision.Sync, failed: Set<Long>) {
+        val current = currentFailover()
+        val from = current.leaving ?: decision.stop.firstOrNull { it in failed } ?: return
+        val running = activeTunnelIds()
+        val to = decision.start.firstOrNull { it in running }
+        val event =
+            when {
+                to == from -> null
+                to != null -> TunnelEvent.FailedOver(from.toInt(), to.toInt())
+                decision.start.isEmpty() && running.isEmpty() ->
+                    TunnelEvent.StoppedUnreachable(from.toInt())
+                else -> {
+                    // Nothing started yet, the next pass tries the next fallback
+                    failover = current.copy(leaving = from)
+                    return
+                }
+            }
+        failover = current.copy(leaving = null)
+        if (event != null) attempt("announce $event") { host.emit(event) }
+    }
 
     private fun markBroken(ids: Set<Long>) {
         log.w { "Tunnel(s) $ids failed to start, counting as unreachable here" }

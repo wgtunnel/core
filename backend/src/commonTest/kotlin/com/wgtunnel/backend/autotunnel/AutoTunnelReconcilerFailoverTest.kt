@@ -1,6 +1,7 @@
 package com.wgtunnel.backend.autotunnel
 
 import com.wgtunnel.backend.Tunnel
+import com.wgtunnel.backend.event.TunnelEvent
 import com.wgtunnel.backend.state.ActiveTunnel
 import com.wgtunnel.backend.state.BackendStatus
 import com.wgtunnel.backend.state.RecoveryStage
@@ -25,7 +26,12 @@ class AutoTunnelReconcilerFailoverTest {
         val status = MutableStateFlow(BackendStatus())
         val unreachable = mutableSetOf<Long>()
         val broken = mutableSetOf<Long>()
+        val events = mutableListOf<TunnelEvent>()
         private val lock = Mutex()
+
+        override suspend fun emit(event: TunnelEvent) {
+            events += event
+        }
 
         override suspend fun <T> exclusively(block: suspend (TunnelActions) -> T): T =
             lock.withLock {
@@ -120,6 +126,7 @@ class AutoTunnelReconcilerFailoverTest {
         // A fallback that handshook stays after its trial
         advanceTimeBy(30.seconds)
         assertEquals(setOf(2L), backend.active())
+        assertEquals(listOf<TunnelEvent>(TunnelEvent.FailedOver(1, 2)), backend.events)
     }
 
     @Test
@@ -153,6 +160,11 @@ class AutoTunnelReconcilerFailoverTest {
         backend.stage(3, RecoveryStage.PassExhausted)
         runCurrent()
         assertEquals(setOf(3L), backend.active())
+        // Keeping the last fallback is not announced
+        assertEquals(
+            listOf<TunnelEvent>(TunnelEvent.FailedOver(1, 2), TunnelEvent.FailedOver(2, 3)),
+            backend.events,
+        )
     }
 
     @Test
@@ -220,6 +232,8 @@ class AutoTunnelReconcilerFailoverTest {
         backend.stage(1, RecoveryStage.PassExhausted)
         runCurrent()
         assertEquals(setOf(3L), backend.active())
+        // Announced once, for the fallback that started
+        assertEquals(listOf<TunnelEvent>(TunnelEvent.FailedOver(1, 3)), backend.events)
     }
 
     @Test
@@ -231,6 +245,7 @@ class AutoTunnelReconcilerFailoverTest {
         backend.stage(1, RecoveryStage.PassExhausted)
         runCurrent()
         assertEquals(setOf(1L), backend.active())
+        assertEquals(emptyList(), backend.events)
     }
 
     private fun offline(action: UnreachableAction) =
@@ -286,6 +301,8 @@ class AutoTunnelReconcilerFailoverTest {
         inputs.value = snapshot(action = UnreachableAction.Stop, ssid = "work")
         runCurrent()
         assertEquals(setOf(1L), backend.active())
+        // Starting again on the new network is not announced
+        assertEquals(listOf<TunnelEvent>(TunnelEvent.StoppedUnreachable(1)), backend.events)
     }
 
     @Test
