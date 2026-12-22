@@ -306,11 +306,7 @@ func mergeOuterPeerEndpoints(cfg *router.Config, outerConfig string) {
 		return
 	}
 	cfg.PeerEndpoints = ocfg.PeerEndpoints
-	for _, p := range ocfg.Routes {
-		if !slices.Contains(cfg.Routes, p) {
-			cfg.Routes = append(cfg.Routes, p)
-		}
-	}
+	cfg.AddRoutes(ocfg.Routes...)
 }
 
 func parseToRouterConfig(conf *wireproxyawg.Configuration) (*router.Config, error) {
@@ -332,7 +328,7 @@ func parseToRouterConfig(conf *wireproxyawg.Configuration) (*router.Config, erro
 	cfg.SearchDomains = device.SearchDomains
 
 	for _, peer := range device.Peers {
-		cfg.Routes = append(cfg.Routes, peer.AllowedIPs...)
+		cfg.AddRoutes(peer.AllowedIPs...)
 
 		if peer.Endpoint == nil || *peer.Endpoint == "" {
 			continue

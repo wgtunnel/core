@@ -77,6 +77,17 @@ func (c *Config) Clone() *Config {
 	return &c2
 }
 
+// AddRoutes adds routes as network prefixes, skipping ones already present. AllowedIPs may carry
+// host bits, like 10.0.0.1/24, which WireGuard accepts but Linux and Windows reject as a route.
+func (c *Config) AddRoutes(routes ...netip.Prefix) {
+	for _, p := range routes {
+		p = p.Masked()
+		if !slices.Contains(c.Routes, p) {
+			c.Routes = append(c.Routes, p)
+		}
+	}
+}
+
 // hasDefaultRoute checks if tunnel is full tunnel for the given family
 func (c *Config) hasDefaultRoute(v4 bool) bool {
 	if c == nil {
