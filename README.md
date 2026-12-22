@@ -97,3 +97,8 @@ If WG Tunnel is useful to you, please consider [sponsoring the project](https://
 ## License
 
 MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for third-party components (AmneziaWG, hev-socks5-tunnel, Tailscale-derived desktop firewall/router).
+
+## Trademarks
+
+"WG Tunnel" and the WG Tunnel logo are trademarks of Zane Schepke and aren't covered by
+the MIT License. Forks must use their own name, icon and app id. See [TRADEMARKS.md](TRADEMARKS.md).
