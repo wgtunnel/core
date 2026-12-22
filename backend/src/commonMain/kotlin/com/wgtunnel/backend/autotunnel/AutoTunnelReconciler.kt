@@ -2,6 +2,7 @@ package com.wgtunnel.backend.autotunnel
 
 import co.touchlab.kermit.Logger
 import com.wgtunnel.backend.event.TunnelEvent
+import com.wgtunnel.backend.features.TunnelRecovery
 import com.wgtunnel.backend.state.ActiveTunnel
 import com.wgtunnel.backend.state.BackendStatus
 import com.wgtunnel.backend.state.RecoveryStage
@@ -49,7 +50,8 @@ interface AutoTunnelHost {
 
     /**
      * Tells the app what failover did, [TunnelEvent.FailedOver] or
-     * [TunnelEvent.StoppedUnreachable].
+     * [TunnelEvent.StoppedUnreachable]. Called outside [exclusively], so a slow app can't hold up
+     * tunnel changes.
      */
     suspend fun emit(event: TunnelEvent) {}
 }
@@ -77,7 +79,8 @@ class AutoTunnelReconciler(
     private val noInternetGrace: Duration = 10.seconds,
     private val retryDelay: Duration = 400.milliseconds,
     private val revokeSettle: Duration = 1500.milliseconds,
-    private val trialWindow: Duration = 15.seconds,
+    // A fallback gets as long to handshake as a recovery bounce does
+    private val trialWindow: Duration = TunnelRecovery.BOUNCE_CHECK_WINDOW,
     private val timeSource: TimeSource = TimeSource.Monotonic,
 ) {
     private val log = Logger.withTag("AutoTunnelReconciler")
@@ -123,6 +126,8 @@ class AutoTunnelReconciler(
     )
 
     @Volatile private var failover = Failover(networkKey = null)
+    // Set by a pass, sent once the pass has released the lock
+    @Volatile private var announcement: TunnelEvent? = null
     private var networkSince: TimeMark = timeSource.markNow()
     // When the network last became usable. A trial only counts time online, so a fallback that
     // started before a drop gets its full window once the network is back.
@@ -226,7 +231,12 @@ class AutoTunnelReconciler(
     private suspend fun converge() {
         var stalled = 0
         repeat(MAX_PASSES) {
-            when (host.exclusively { actions -> pass(actions) }) {
+            val result = host.exclusively { actions -> pass(actions) }
+            announcement?.let { event ->
+                announcement = null
+                attempt("announce $event") { host.emit(event) }
+            }
+            when (result) {
                 Pass.Settled -> return
                 Pass.Progressed -> stalled = 0
                 Pass.Stalled -> {
@@ -324,7 +334,7 @@ class AutoTunnelReconciler(
      * runs, so fallbacks that won't start are skipped over, and going back to the tunnel itself is
      * not announced.
      */
-    private suspend fun announce(decision: AutoTunnelDecision.Sync, failed: Set<Long>) {
+    private fun announce(decision: AutoTunnelDecision.Sync, failed: Set<Long>) {
         val current = currentFailover()
         val from = current.leaving ?: decision.stop.firstOrNull { it in failed } ?: return
         val running = activeTunnelIds()
@@ -332,9 +342,9 @@ class AutoTunnelReconciler(
         val event =
             when {
                 to == from -> null
-                to != null -> TunnelEvent.FailedOver(from.toInt(), to.toInt())
+                to != null -> TunnelEvent.FailedOver(from.backendId(), to.backendId())
                 decision.start.isEmpty() && running.isEmpty() ->
-                    TunnelEvent.StoppedUnreachable(from.toInt())
+                    TunnelEvent.StoppedUnreachable(from.backendId())
                 else -> {
                     // Nothing started yet, the next pass tries the next fallback
                     failover = current.copy(leaving = from)
@@ -342,7 +352,7 @@ class AutoTunnelReconciler(
                 }
             }
         failover = current.copy(leaving = null)
-        if (event != null) attempt("announce $event") { host.emit(event) }
+        announcement = event
     }
 
     private fun markBroken(ids: Set<Long>) {
@@ -377,7 +387,7 @@ class AutoTunnelReconciler(
                     UnreachableAction.FallBack -> true
                 }
             for (id in candidates.ids) {
-                val tunnel = status.activeTunnels[id.toInt()] ?: continue
+                val tunnel = status.activeTunnels[id.backendId()] ?: continue
                 if (id in current.failed) continue
                 val trialStart = current.trials[id]
                 if (trialStart != null && tunnel.isTransportHealthy()) {
@@ -385,7 +395,7 @@ class AutoTunnelReconciler(
                 }
                 if (!acts) continue
                 val reason = failureReason(tunnel, needed, current.trials[id]) ?: continue
-                log.w { "Tunnel ${tunnel.tunnel?.name ?: id} unreachable here: $reason" }
+                log.w { "Tunnel $id unreachable here: $reason" }
                 current = current.copy(failed = current.failed + id, trials = current.trials - id)
             }
         }
@@ -399,7 +409,9 @@ class AutoTunnelReconciler(
         trialStart: TimeMark?,
     ): String? =
         when {
-            tunnel.recoveryStage >= needed -> "recovery stage ${tunnel.recoveryStage}"
+            // The stage resets just after health returns, so a healthy tunnel isn't judged on it
+            !tunnel.isTransportHealthy() && tunnel.recoveryStage >= needed ->
+                "recovery stage ${tunnel.recoveryStage}"
             trialStart != null &&
                 minOf(trialStart.elapsedNow(), usableSince.elapsedNow()) >= trialWindow ->
                 "no handshake within $trialWindow"
@@ -427,6 +439,10 @@ class AutoTunnelReconciler(
 
     private fun activeTunnelIds(): Set<Long> =
         status.value.activeTunnels.keys.map { it.toLong() }.toSet()
+
+    // Auto tunnel settings use Long ids and the backend Int ones. Both come from the app's
+    // database, so the conversion is exact.
+    private fun Long.backendId(): Int = toInt()
 
     // Tracked as inputs arrive, not when a pass runs, so a network change clears the override when
     // it happens and an override set after it can't be cleared by a pass that was queued behind it

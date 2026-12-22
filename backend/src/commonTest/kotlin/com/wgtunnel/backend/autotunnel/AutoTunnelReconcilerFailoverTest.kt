@@ -27,10 +27,13 @@ class AutoTunnelReconcilerFailoverTest {
         val unreachable = mutableSetOf<Long>()
         val broken = mutableSetOf<Long>()
         val events = mutableListOf<TunnelEvent>()
+        // Whether the reconciler held the lock for each event
+        val emittedUnderLock = mutableListOf<Boolean>()
         private val lock = Mutex()
 
         override suspend fun emit(event: TunnelEvent) {
             events += event
+            emittedUnderLock += lock.isLocked
         }
 
         override suspend fun <T> exclusively(block: suspend (TunnelActions) -> T): T =
@@ -54,13 +57,19 @@ class AutoTunnelReconcilerFailoverTest {
             status.update { it.copy(activeTunnels = it.activeTunnels - id.toInt()) }
         }
 
-        fun stage(id: Long, stage: RecoveryStage) {
+        // Recovery only raises a stage while the tunnel is failing
+        fun stage(id: Long, stage: RecoveryStage) =
+            update(id) {
+                it.copy(recoveryStage = stage, transportState = Tunnel.State.Up.HandshakeFailure)
+            }
+
+        // Health returns a moment before recovery resets the stage
+        fun healthy(id: Long) = update(id) { it.copy(transportState = Tunnel.State.Up.Healthy) }
+
+        private fun update(id: Long, transform: (ActiveTunnel) -> ActiveTunnel) {
             status.update {
                 val tunnel = it.activeTunnels.getValue(id.toInt())
-                it.copy(
-                    activeTunnels =
-                        it.activeTunnels + (id.toInt() to tunnel.copy(recoveryStage = stage)),
-                )
+                it.copy(activeTunnels = it.activeTunnels + (id.toInt() to transform(tunnel)))
             }
         }
 
@@ -127,6 +136,23 @@ class AutoTunnelReconcilerFailoverTest {
         advanceTimeBy(30.seconds)
         assertEquals(setOf(2L), backend.active())
         assertEquals(listOf<TunnelEvent>(TunnelEvent.FailedOver(1, 2)), backend.events)
+        assertEquals(listOf(false), backend.emittedUnderLock)
+    }
+
+    @Test
+    fun healthyTunnelIsNotFailedOnAnOldStage() = runTest {
+        val backend = FakeBackend()
+        val inputs = MutableStateFlow(snapshot())
+        reconciler(backend, inputs)
+        backend.stage(1, RecoveryStage.TimerElapsed)
+        runCurrent()
+
+        // Healthy again, with the stage not reset yet when the timing setting changes
+        backend.healthy(1)
+        inputs.value = snapshot(timing = FailoverTiming.RightAway)
+        runCurrent()
+        assertEquals(setOf(1L), backend.active())
+        assertEquals(emptyList(), backend.events)
     }
 
     @Test
