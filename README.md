@@ -26,6 +26,7 @@ WireGuard and AmneziaWG config parsing, tunnel orchestration and recovery, DNS b
 | Artifact | Description |
 | --- | --- |
 | `com.wgtunnel:parser` | WireGuard / AmneziaWG conf parser (JVM) |
+| `com.wgtunnel:backup` | App backup archive format and encryption (JVM) |
 | `com.wgtunnel:backend` | Kotlin Multiplatform tunnel backend (pulls the Android or JVM variant) |
 | `com.wgtunnel:backend-android` | Android variant of the backend |
 | `com.wgtunnel:backend-jvm` | JVM / desktop variant of the backend |
@@ -73,6 +74,7 @@ repositories {
 
 dependencies {
     implementation("com.wgtunnel:parser:<version>")
+    implementation("com.wgtunnel:backup:<version>")
     implementation("com.wgtunnel:backend:<version>")
     // Android
     implementation("com.wgtunnel:backend-android-jni:<version>")
