@@ -160,6 +160,14 @@ class BackupArchiveTest {
     }
 
     @Test
+    fun `truncated backups are invalid, not a crash`() {
+        val whole = backup(password)
+        for (size in listOf(whole.size / 2, 196, 40)) {
+            assertEquals(DecodedBackup.Invalid, read(whole.copyOf(size), password), "size $size")
+        }
+    }
+
+    @Test
     fun `unexpected entries and garbage are invalid`() {
         val files = entries(backup(null)).toMutableMap()
         files["extra.txt"] = byteArrayOf(1)

@@ -187,7 +187,8 @@ object BackupArchive {
                     }
                 }
             }
-        } catch (_: java.util.zip.ZipException) {
+        } catch (_: java.io.IOException) {
+            // ZipException, and EOFException from a truncated file
             return Unpacked(failure = DecodedBackup.Invalid)
         }
         val rawManifest = manifestBytes ?: return Unpacked(failure = DecodedBackup.Invalid)

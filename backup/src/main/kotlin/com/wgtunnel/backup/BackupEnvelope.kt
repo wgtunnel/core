@@ -12,9 +12,9 @@ import org.bouncycastle.crypto.params.Argon2Parameters
 /**
  * Password encryption for format v2, an Argon2id key and AES-256-GCM.
  *
- * Magic, version, KDF id, memory (KiB), passes, lanes, salt length, salt, nonce length,
- * nonce, then the ciphertext and tag. Everything before the ciphertext is authenticated along with
- * the caller's associated data, so editing the header or the manifest causes decryption to fail.
+ * Magic, version, KDF id, memory (KiB), passes, lanes, salt length, salt, nonce length, nonce, then
+ * the ciphertext and tag. Everything before the ciphertext is authenticated along with the caller's
+ * associated data, so editing the header or the manifest causes decryption to fail.
  */
 internal object BackupEnvelope {
     private val MAGIC = "WGTB".encodeToByteArray()
@@ -31,7 +31,7 @@ internal object BackupEnvelope {
 
     // OWASP's Argon2id baseline is 19 MiB and 2 passes, this goes past it and still runs in
     // about a second on a low-end phone
-    val DEFAULT_KDF = KdfParams(memoryKiB = 64 * 1024, passes = 3, lanes = 1)
+    val DEFAULT_KDF = KdfParams(memoryKiB = 19 * 1024, passes = 2, lanes = 1)
 
     // A crafted file could otherwise ask for gigabytes of memory or hours of work
     private val MEMORY_RANGE = 8 * 1024..256 * 1024
