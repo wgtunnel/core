@@ -33,8 +33,9 @@ internal object BackupEnvelope {
     // about a second on a low-end phone
     val DEFAULT_KDF = KdfParams(memoryKiB = 19 * 1024, passes = 2, lanes = 1)
 
-    // A crafted file could otherwise ask for gigabytes of memory or hours of work
-    private val MEMORY_RANGE = 8 * 1024..256 * 1024
+    // A crafted file could otherwise ask for gigabytes of memory or hours of work. The memory cap
+    // fits small heaps (the desktop native app allows 96 MB) and still reads 1.18.0's 64 MiB.
+    private val MEMORY_RANGE = 8 * 1024..64 * 1024
     private val PASSES_RANGE = 1..16
     private val LANES_RANGE = 1..8
 

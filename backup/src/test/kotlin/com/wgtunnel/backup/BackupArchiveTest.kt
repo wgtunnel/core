@@ -123,13 +123,25 @@ class BackupArchiveTest {
         assertEquals(DecodedBackup.WrongPassword, read(zipOf(files), password))
     }
 
-    @Test
-    fun `excessive KDF parameters are rejected before deriving`() {
+    private fun withMemoryKiB(memoryKiB: Int): ByteArray {
         val files = entries(backup(password)).toMutableMap()
         val sealed = files.getValue("database.sqlite3.enc").copyOf()
-        ByteBuffer.wrap(sealed).putInt(6, Int.MAX_VALUE)
+        ByteBuffer.wrap(sealed).putInt(6, memoryKiB)
         files["database.sqlite3.enc"] = sealed
-        assertEquals(DecodedBackup.Invalid, read(zipOf(files), password))
+        return zipOf(files)
+    }
+
+    @Test
+    fun `excessive KDF parameters are rejected before deriving`() {
+        for (memoryKiB in listOf(64 * 1024 + 1, 256 * 1024, Int.MAX_VALUE)) {
+            assertEquals(DecodedBackup.Invalid, read(withMemoryKiB(memoryKiB), password))
+        }
+    }
+
+    @Test
+    fun `the largest accepted KDF memory is derived`() {
+        // Derived, then fails authentication as the header was edited
+        assertEquals(DecodedBackup.WrongPassword, read(withMemoryKiB(64 * 1024), password))
     }
 
     @Test
