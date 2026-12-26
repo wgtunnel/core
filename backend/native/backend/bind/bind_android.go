@@ -25,6 +25,15 @@ func NewBind(bypass bool) conn.Bind {
 	return conn.NewStdNetBindWithControl(withTTL(ttl))
 }
 
+// RelayControl protects a proxy's UDP relay socket when bypass is set, so its replies to
+// clients on the network don't go into the kill switch's VPN interface.
+func RelayControl(bypass bool) func(network, address string, c syscall.RawConn) error {
+	if bypass {
+		return protectControlFunc
+	}
+	return nil
+}
+
 func protectControlFunc(network, address string, c syscall.RawConn) error {
 	var opErr error
 	err := c.Control(func(fd uintptr) {

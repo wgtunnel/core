@@ -9,12 +9,11 @@ data class BackendStatus(
     val dnsMode: DnsBoostrapMode = DnsBoostrapMode.System,
 ) {
     fun toNotificationComparisonKey(): Any =
-        activeTunnels.mapValues { (_, tunnel) ->
+        activeTunnels.mapValues { [_, tunnel] ->
             Triple(
                 tunnel.transportState,
                 tunnel.bootstrapState,
-                tunnel.mode is BackendMode.Vpn ||
-                    tunnel.mode is BackendMode.Proxy.KillSwitchPrimary,
+                tunnel.mode is BackendMode.Vpn,
             )
         } to (activeTunnels.keys to (killSwitch.enabled to dnsMode))
 }

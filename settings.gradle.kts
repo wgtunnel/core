@@ -25,4 +25,6 @@ include(":hevtunnel")
 
 include(":parser")
 
+include(":backup")
+
 include(":backend-android-jni")

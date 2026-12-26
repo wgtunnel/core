@@ -15,8 +15,8 @@ import (
 	"strings"
 
 	"github.com/wgtunnel/backend/instance"
+	"github.com/wgtunnel/backend/ipstack"
 	"github.com/wgtunnel/backend/log"
-	"golang.org/x/net/nettest"
 )
 
 const (
@@ -94,7 +94,7 @@ func SetDNS(
 func usableServers(servers []netip.Addr) []netip.Addr {
 	out := make([]netip.Addr, 0, len(servers))
 	for _, ip := range servers {
-		if ip.Is6() && !nettest.SupportsIPv6() {
+		if ip.Is6() && !ipstack.IPv6() {
 			continue
 		}
 		out = append(out, ip)

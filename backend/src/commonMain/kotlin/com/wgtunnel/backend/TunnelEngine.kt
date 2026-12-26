@@ -1,6 +1,7 @@
 package com.wgtunnel.backend
 
 import com.wgtunnel.backend.model.BackendMode
+import com.wgtunnel.backend.model.EnginePath
 import com.wgtunnel.backend.model.EngineStartResult
 import com.wgtunnel.backend.model.dns.TunnelDnsConfig
 import com.wgtunnel.parser.ActiveConfig
@@ -12,6 +13,7 @@ internal interface TunnelEngine {
         tunnelId: Int,
         handle: Int,
         mode: BackendMode,
+        path: EnginePath,
         tunnelDnsConfig: TunnelDnsConfig? = null,
         // A failed start normally destroys the VPN runtime. A bounce keeps it so a failure can't
         // take down the interface that protects the user.

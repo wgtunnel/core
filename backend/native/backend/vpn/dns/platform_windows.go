@@ -9,8 +9,8 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/wgtunnel/backend/ipstack"
 	"github.com/wgtunnel/backend/log"
-	"golang.org/x/net/nettest"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
@@ -43,7 +43,7 @@ func SetDNS(
 		switch {
 		case d.Is4():
 			v4 = append(v4, d)
-		case d.Is6() && nettest.SupportsIPv6():
+		case d.Is6() && ipstack.IPv6():
 			v6 = append(v6, d)
 		}
 	}

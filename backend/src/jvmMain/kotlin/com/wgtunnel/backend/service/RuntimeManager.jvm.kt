@@ -17,6 +17,9 @@ actual class RuntimeManager actual constructor(applicationProvider: ApplicationP
     actual val vpnUsesOsTunFd: Boolean
         get() = false
 
+    actual val killSwitchHoldsInterface: Boolean
+        get() = false
+
     actual suspend fun getOrCreateVpnRuntime(): VpnRuntime {
         return DesktopVpnRuntime
     }

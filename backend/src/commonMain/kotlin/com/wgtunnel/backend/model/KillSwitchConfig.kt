@@ -1,7 +1,7 @@
 package com.wgtunnel.backend.model
 
-data class KillSwitchConfig(
-    val allowedIps: Set<String>,
-    val metered: Boolean,
-    val dualStack: Boolean,
-)
+/**
+ * Android only. Desktop's firewall has no interface to configure. Local networks are set with
+ * Backend.setAllowedLocalNetworks on both platforms.
+ */
+data class KillSwitchConfig(val metered: Boolean, val dualStack: Boolean)

@@ -38,6 +38,7 @@ object TProxyService {
           username: '${config.username}'
           password: '${config.password}'
           udp: 'udp'
+          pipeline: true
     """
                 .trimIndent()
 

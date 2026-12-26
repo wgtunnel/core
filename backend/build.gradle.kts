@@ -42,9 +42,9 @@ kotlin {
         androidMain.dependencies {
             implementation(project(":hevtunnel"))
             implementation(project(":backend-android-jni"))
+            implementation(libs.androidx.core.ktx)
             implementation(libs.androidx.lifecycle.service)
             implementation(libs.libsu)
-            implementation(libs.androidx.appcompat)
         }
         commonMain.dependencies {
             api(project(":parser"))
@@ -60,6 +60,10 @@ kotlin {
             implementation(libs.ipaddress)
         }
         jvmMain.dependencies { implementation(libs.nucleus.core.runtime) }
+        commonTest.dependencies {
+            implementation(libs.kotlin.test)
+            implementation(libs.kotlinx.coroutines.test)
+        }
     }
 }
 

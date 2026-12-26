@@ -118,7 +118,7 @@ func createInterface(ifName string, config string) int32 {
 		return -1
 	}
 
-	cfg, err := parseToRouterConfig(conf, 0)
+	cfg, err := parseToRouterConfig(conf)
 	if err == nil {
 		cfg.Exceptions = router.TunnelExceptions(config)
 	}
@@ -220,7 +220,7 @@ func startVpn(
 	var routerCfg *router.Config
 	if rt != nil {
 		if conf, err := wireproxyawg.ParseConfigString(config); err == nil {
-			if cfg, err := parseToRouterConfig(conf, 0); err == nil {
+			if cfg, err := parseToRouterConfig(conf); err == nil {
 				cfg.Exceptions = router.TunnelExceptions(config)
 				applyFakeDNSOverride(cfg, dnsConfig)
 				mergeOuterPeerEndpoints(cfg, outerConfig)
@@ -301,19 +301,15 @@ func mergeOuterPeerEndpoints(cfg *router.Config, outerConfig string) {
 		log.Debug(tag, "outer hop router merge parse: %v", err)
 		return
 	}
-	ocfg, err := parseToRouterConfig(oconf, 0)
+	ocfg, err := parseToRouterConfig(oconf)
 	if err != nil {
 		return
 	}
 	cfg.PeerEndpoints = ocfg.PeerEndpoints
-	for _, p := range ocfg.Routes {
-		if !slices.Contains(cfg.Routes, p) {
-			cfg.Routes = append(cfg.Routes, p)
-		}
-	}
+	cfg.AddRoutes(ocfg.Routes...)
 }
 
-func parseToRouterConfig(conf *wireproxyawg.Configuration, listenPort uint16) (*router.Config, error) {
+func parseToRouterConfig(conf *wireproxyawg.Configuration) (*router.Config, error) {
 	device := conf.Device
 	if device == nil {
 		return nil, errors.New("no [Interface] section found in config")
@@ -330,10 +326,9 @@ func parseToRouterConfig(conf *wireproxyawg.Configuration, listenPort uint16) (*
 	}
 	cfg.DNS = device.DNS
 	cfg.SearchDomains = device.SearchDomains
-	cfg.ListenPort = listenPort
 
 	for _, peer := range device.Peers {
-		cfg.Routes = append(cfg.Routes, peer.AllowedIPs...)
+		cfg.AddRoutes(peer.AllowedIPs...)
 
 		if peer.Endpoint == nil || *peer.Endpoint == "" {
 			continue
@@ -417,7 +412,7 @@ func refreshVpnTunnel(handle int32, config string) int32 {
 			log.Error(tag, "refresh parse: %v", err)
 			return -1
 		}
-		fresh, err := parseToRouterConfig(conf, 0)
+		fresh, err := parseToRouterConfig(conf)
 		if err != nil {
 			log.Error(tag, "refresh router config: %v", err)
 			return -1

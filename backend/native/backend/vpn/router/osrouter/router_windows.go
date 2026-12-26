@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
+	"github.com/wgtunnel/backend/ipstack"
 	"github.com/wgtunnel/backend/log"
 	"github.com/wgtunnel/backend/network"
 	"github.com/wgtunnel/backend/resume"
@@ -29,7 +30,6 @@ import (
 	"github.com/wgtunnel/backend/vpn/firewall/osfirewall"
 	"github.com/wgtunnel/backend/vpn/router"
 	"go4.org/netipx"
-	"golang.org/x/net/nettest"
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
@@ -94,7 +94,7 @@ func New(iface string, fw firewall.Firewall, tunnel tun.Device) (router.Router, 
 	r := &windowsRouter{
 		iface:              iface,
 		fw:                 fw.(*osfirewall.WindowsFirewall),
-		v6Available:        nettest.SupportsIPv6(),
+		v6Available:        ipstack.IPv6(),
 		nativeTun:          nativeTun,
 		rawLuid:            rawLuid,
 		luid:               winipcfg.LUID(rawLuid),
@@ -203,7 +203,7 @@ func (r *windowsRouter) syncFirewallState(newC *router.Config, requiresKSv4, req
 	// If kill switch is active (independent or just enabled), always add tunnel bypasses
 	if r.fw.IsEnabled() {
 		log.Debug(tag, "FW enabled, adding tunnel bypass..")
-		if err := r.fw.BypassTunnel(r.rawLuid, newC.ListenPort); err != nil {
+		if err := r.fw.BypassTunnel(r.rawLuid); err != nil {
 			return fmt.Errorf("add firewall bypasses: %w", err)
 		}
 	}

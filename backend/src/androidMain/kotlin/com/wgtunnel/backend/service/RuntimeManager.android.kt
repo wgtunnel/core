@@ -30,6 +30,11 @@ actual class RuntimeManager actual constructor(applicationProvider: ApplicationP
     actual val vpnUsesOsTunFd: Boolean
         get() = true
 
+    actual val killSwitchHoldsInterface: Boolean
+        get() = true
+
+    @Volatile private var allowedLocalNetworks: Set<String> = emptySet()
+
     private val _vpnService = MutableStateFlow<VpnService?>(null)
     internal val vpnServiceFlow: StateFlow<VpnService?> = _vpnService.asStateFlow()
 
@@ -82,8 +87,11 @@ actual class RuntimeManager actual constructor(applicationProvider: ApplicationP
 
     suspend fun stopVpnService() {
         val service = _vpnService.value ?: return
-        // don't shut down the vpn if we have kill switch active
-        if (service.isKillSwitchActive) return
+        // The kill switch keeps the VPN up. Only the tunnel's replaced interface goes.
+        if (service.isKillSwitchActive) {
+            service.closeVpnTunnelFd()
+            return
+        }
         try {
             service.shutdown()
             withTimeoutOrNull(SERVICE_SHUTDOWN_TIMEOUT_MILLIS.milliseconds) {
@@ -153,20 +161,26 @@ actual class RuntimeManager actual constructor(applicationProvider: ApplicationP
         }
     }
 
-    // Android lockdown takes its LAN networks from KillSwitchConfig
-    actual suspend fun setAllowedLocalNetworks(networks: Set<String>) = Unit
+    // Routes are fixed when the interface is built, so a change rebuilds it
+    actual suspend fun setAllowedLocalNetworks(networks: Set<String>) {
+        if (networks == allowedLocalNetworks) return
+        allowedLocalNetworks = networks
+        val service = _vpnService.value ?: return
+        val config = service.currentKillSwitchConfig ?: return
+        service.setKillSwitch(config, networks)
+    }
 
     actual suspend fun setKillSwitch(config: KillSwitchConfig?) {
         if (config == null) {
             val service = _vpnService.value ?: return
-            service.setKillSwitch(null)
-            // Lockdown held the VPN session open past its tunnels, so release it unless a
+            service.setKillSwitch(null, emptySet())
+            // The kill switch held the VPN session open past its tunnels, so release it unless a
             // VPN tunnel still uses it
             if (!service.hasVpnTunnel) destroyVpnRuntime(emptyList())
             return
         }
         getCompanionService()
-        getVpnService().setKillSwitch(config)
+        getVpnService().setKillSwitch(config, allowedLocalNetworks)
     }
 
     actual suspend fun isKillSwitchEnabled(): Boolean {

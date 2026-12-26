@@ -8,6 +8,8 @@ enum class DnsEndpointProtocol {
     DOH,
     DOT,
     UDP,
+    /** The encrypted server the tunnel's DNS servers designate (DDR, RFC 9462), no endpoint */
+    DDR,
 }
 
 sealed class DnsValidationError {
@@ -44,7 +46,8 @@ object DnsValidator {
         if (value.isEmpty()) return value
 
         return when (protocol) {
-            DnsEndpointProtocol.SYSTEM -> value
+            DnsEndpointProtocol.SYSTEM,
+            DnsEndpointProtocol.DDR -> value
             DnsEndpointProtocol.DOH -> normalizeDoH(value)
             DnsEndpointProtocol.DOT -> normalizeHostPort(value, DEFAULT_DOT_PORT)
             DnsEndpointProtocol.UDP -> normalizeHostPort(value, DEFAULT_DNS_PORT)
@@ -52,13 +55,16 @@ object DnsValidator {
     }
 
     fun validateEndpoint(protocol: DnsEndpointProtocol, endpoint: String?): Result {
-        if (protocol == DnsEndpointProtocol.SYSTEM) return Result.Valid
+        if (protocol == DnsEndpointProtocol.SYSTEM || protocol == DnsEndpointProtocol.DDR) {
+            return Result.Valid
+        }
 
         val value = endpoint?.trim().orEmpty()
         if (value.isEmpty()) return Result.Invalid(DnsValidationError.Empty)
 
         return when (protocol) {
-            DnsEndpointProtocol.SYSTEM -> Result.Valid
+            DnsEndpointProtocol.SYSTEM,
+            DnsEndpointProtocol.DDR -> Result.Valid
             DnsEndpointProtocol.DOH -> validateDoH(value)
             DnsEndpointProtocol.DOT -> validateHostPort(value, DEFAULT_DOT_PORT)
             DnsEndpointProtocol.UDP -> validateHostPort(value, DEFAULT_DNS_PORT)

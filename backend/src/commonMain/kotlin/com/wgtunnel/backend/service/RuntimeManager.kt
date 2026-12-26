@@ -20,5 +20,11 @@ expect class RuntimeManager(applicationProvider: ApplicationProvider) {
     suspend fun setAllowedLocalNetworks(networks: Set<String>)
 
     val vpnUsesOsTunFd: Boolean
+
+    /**
+     * The kill switch is a VPN interface tunnels run behind (Android), rather than a firewall
+     * beside them (desktop).
+     */
+    val killSwitchHoldsInterface: Boolean
     val uapiPath: String
 }

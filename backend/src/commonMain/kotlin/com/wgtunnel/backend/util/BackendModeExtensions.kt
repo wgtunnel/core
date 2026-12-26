@@ -10,25 +10,18 @@ internal fun BackendMode.rebuildModeWithHostMap(
 ): BackendMode {
     val resolvedPeers = config.buildResolvedPeers(hostMap)
     val resolvedConfig = config.copy(peers = resolvedPeers)
-    return when (this) {
-        is BackendMode.Vpn -> copy(config = resolvedConfig)
-        is BackendMode.Proxy.Standard -> copy(config = resolvedConfig)
-        is BackendMode.Proxy.KillSwitchPrimary -> copy(config = resolvedConfig)
-    }
+    return withConfig(resolvedConfig)
 }
 
 internal fun BackendMode.withEndpointsFrom(active: ActiveConfig): BackendMode {
     val resolvedConfig = config.withEndpointsFrom(active)
-    return when (this) {
-        is BackendMode.Vpn -> copy(config = resolvedConfig)
-        is BackendMode.Proxy.Standard -> copy(config = resolvedConfig)
-        is BackendMode.Proxy.KillSwitchPrimary -> copy(config = resolvedConfig)
-    }
+    return withConfig(resolvedConfig)
 }
 
 /** This config with each peer's live endpoint from [active], where it has one. */
 internal fun Config.withEndpointsFrom(active: ActiveConfig): Config {
-    val endpointByKey = active.peers.associate { it.publicKey to it.endpoint }
+    val endpointByKey =
+        active.peers.associate { (val publicKey, val endpoint) -> publicKey to endpoint }
     return copy(
         peers =
             peers.map { peer ->
