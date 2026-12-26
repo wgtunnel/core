@@ -19,6 +19,7 @@ import (
 	"github.com/wgtunnel/backend/bind"
 	"github.com/wgtunnel/backend/bootstrap/bypass"
 	"github.com/wgtunnel/backend/constants"
+	dnsstatus "github.com/wgtunnel/backend/dns/status"
 	hand "github.com/wgtunnel/backend/handle"
 	"github.com/wgtunnel/backend/hop"
 	"github.com/wgtunnel/backend/ipc"
@@ -167,6 +168,7 @@ func startVpnDevice(
 	tunnelMu.Lock()
 	tunnelHandles[tunHandle] = TunnelHandle{device: tunDevice, uapi: uapi}
 	tunnelMu.Unlock()
+	dnsstatus.Register(tunHandle, wrapped)
 	hop.Attach(tunHandle, outer, tunDevice)
 	outerAttached = true
 	return 0
@@ -217,6 +219,7 @@ func stopVpn(handle int32) {
 	}
 	delete(tunnelHandles, handle)
 	tunnelMu.Unlock()
+	dnsstatus.Unregister(handle)
 
 	if tunHandle.uapi != nil {
 		tunHandle.uapi.Close()

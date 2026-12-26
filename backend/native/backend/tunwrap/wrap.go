@@ -12,6 +12,7 @@ import (
 	platform "github.com/wgtunnel/backend/dns/transport/local"
 	"github.com/wgtunnel/backend/log"
 	"github.com/wgtunnel/backend/tunwrap/dns"
+	"github.com/wgtunnel/backend/tunwrap/ownflows"
 	wrap "github.com/wgtunnel/backend/tunwrap/tun"
 )
 
@@ -50,6 +51,13 @@ func MaybeWrapTUNDial(base tun.Device, dnsConfigJSON string, dial DialContextFun
 	if err != nil || pathMTU <= 0 {
 		pathMTU = 1280
 	}
+	// Connections the engine opens itself are exempt from the hijack: lookups
+	// to the upstream resolver would loop through the transport being
+	// resolved, and Block would drop a DoT upstream that has no literal IP.
+	ownFlows := ownflows.New()
+	if dial != nil {
+		dial = ownFlows.Wrap(dial)
+	}
 	engine, err := Setup(cfg, local, dial, pathMTU)
 	if err != nil {
 		base.Close()
@@ -77,6 +85,7 @@ func MaybeWrapTUNDial(base tun.Device, dnsConfigJSON string, dial DialContextFun
 		cfg.LocalSuffixes,
 		passthrough,
 		passthroughDoT,
+		ownFlows,
 	)
 	if err != nil {
 		_ = engine.Close()

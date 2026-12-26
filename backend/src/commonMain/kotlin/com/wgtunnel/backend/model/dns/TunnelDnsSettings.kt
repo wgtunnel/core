@@ -11,7 +11,10 @@ import com.wgtunnel.parser.Config
 enum class TunnelDnsMode {
     /** The tunnel config's own DNS servers */
     OFF,
-    /** All lookups go to [TunnelDnsSettings.endpoint] over DoH or DoT */
+    /**
+     * All lookups go to [TunnelDnsSettings.endpoint] over DoH or DoT, or with
+     * [DnsEndpointProtocol.DDR] to the encrypted server the tunnel's DNS servers designate
+     */
     ENCRYPTED,
     /** Local suffixes go one way and everything else the other, see [DnsSplitMode] */
     SPLIT,
@@ -29,6 +32,13 @@ data class TunnelDnsSettings(
     val localSuffixes: String?,
     val foreignDnsPolicy: ForeignDnsPolicy,
     val splitMode: DnsSplitMode,
+    // Plain DNS servers (literal IPs, comma separated) that resolve a DoH or DoT endpoint's
+    // hostname
+    // inside the tunnel. Empty means the tunnel config's own DNS servers
+    val upstreamResolver: String? = null,
+    // With [DnsEndpointProtocol.DDR], the only server name discovery accepts. When set, discovery
+    // never falls back to plain DNS
+    val serverName: String? = null,
 )
 
 /**
@@ -42,6 +52,13 @@ fun TunnelDnsSettings.toTunnelDnsConfig(config: Config): TunnelDnsConfig? =
         TunnelDnsMode.OFF -> null
         TunnelDnsMode.ALL_LOCAL ->
             TunnelDnsConfig(defaultTransport = "local", foreignDnsPolicy = foreignDnsPolicy)
+        TunnelDnsMode.ENCRYPTED if protocol == DnsEndpointProtocol.DDR ->
+            TunnelDnsConfig(
+                defaultTransport = "ddr",
+                upstream = designatingResolvers(config),
+                serverName = expectedServerName(),
+                foreignDnsPolicy = foreignDnsPolicy,
+            )
         TunnelDnsMode.ENCRYPTED -> {
             val endpoint =
                 endpoint
@@ -53,7 +70,8 @@ fun TunnelDnsSettings.toTunnelDnsConfig(config: Config): TunnelDnsConfig? =
                     DnsEndpointProtocol.DOH -> "doh"
                     DnsEndpointProtocol.DOT -> "dot"
                     DnsEndpointProtocol.UDP,
-                    DnsEndpointProtocol.SYSTEM ->
+                    DnsEndpointProtocol.SYSTEM,
+                    DnsEndpointProtocol.DDR ->
                         throw BackendException.ConfigMissingDNS(
                             "$protocol is invalid for encrypted mode",
                         )
@@ -63,6 +81,7 @@ fun TunnelDnsSettings.toTunnelDnsConfig(config: Config): TunnelDnsConfig? =
                 upstream = listOf(endpoint),
                 serverName = serverName(endpoint),
                 foreignDnsPolicy = foreignDnsPolicy,
+                upstreamResolver = upstreamResolvers(config),
             )
         }
         TunnelDnsMode.SPLIT -> splitConfig(config)
@@ -96,6 +115,13 @@ private fun TunnelDnsSettings.splitConfig(config: Config): TunnelDnsConfig {
         }
         return base.copy(upstream = servers)
     }
+    if (protocol == DnsEndpointProtocol.DDR) {
+        return base.copy(
+            defaultTransport = "ddr",
+            upstream = designatingResolvers(config),
+            serverName = expectedServerName(),
+        )
+    }
     val endpoint =
         endpoint ?: throw BackendException.ConfigMissingDNS("Endpoint missing for split DNS mode")
     return when (protocol) {
@@ -105,12 +131,36 @@ private fun TunnelDnsSettings.splitConfig(config: Config): TunnelDnsConfig {
                 defaultTransport = if (protocol == DnsEndpointProtocol.DOH) "doh" else "dot",
                 upstream = listOf(endpoint),
                 serverName = serverName(endpoint),
+                upstreamResolver = upstreamResolvers(config),
             )
         DnsEndpointProtocol.UDP -> base.copy(upstream = listOf(DnsHostUtils.ensurePort53(endpoint)))
-        DnsEndpointProtocol.SYSTEM ->
+        DnsEndpointProtocol.SYSTEM,
+        DnsEndpointProtocol.DDR ->
             throw BackendException.ConfigMissingDNS("$protocol is invalid for split mode")
     }
 }
+
+// The tunnel's DNS servers, asked for the encrypted server they designate
+private fun designatingResolvers(config: Config): List<String> =
+    config
+        .parseDnsServersOnly()
+        .filter { DnsHostUtils.isIpAddress(it) }
+        .map { DnsHostUtils.ensurePort53(it) }
+        .ifEmpty {
+            throw BackendException.ConfigMissingDNS(
+                "Automatic DNS requires DNS servers in the tunnel config",
+            )
+        }
+
+private fun TunnelDnsSettings.expectedServerName(): String? = serverName?.trim()?.ifEmpty { null }
+
+// A DoH or DoT endpoint's hostname is resolved inside the tunnel: by the servers given in the
+// settings, or else by the tunnel's own DNS servers. With neither, bootstrap DNS resolves it
+private fun TunnelDnsSettings.upstreamResolvers(config: Config): List<String> =
+    DnsValidator.parseUpstreamResolvers(upstreamResolver).ifEmpty {
+        // DNS lines may also carry search domains, only servers are usable here
+        config.parseDnsServersOnly().filter { DnsHostUtils.isIpAddress(it) }
+    }
 
 // The host only, without any user:password@ (DoH auth) that would otherwise be sent as the TLS name
 private fun serverName(endpoint: String): String {

@@ -14,6 +14,7 @@ import (
 	wireproxyawg "github.com/artem-russkikh/wireproxy-awg"
 	"github.com/wgtunnel/backend/bind"
 	"github.com/wgtunnel/backend/constants"
+	dnsstatus "github.com/wgtunnel/backend/dns/status"
 	handlepkg "github.com/wgtunnel/backend/handle"
 	"github.com/wgtunnel/backend/hop"
 	"github.com/wgtunnel/backend/ipc"
@@ -196,6 +197,7 @@ func startProxy(handle int32, ifName string, config string, uapiPath string, byp
 
 	tunnelMu.Lock()
 	virtualTunnelHandles[handle] = virtualTun
+	dnsstatus.Register(handle, deviceTUN)
 	cancelFuncs[handle] = tunnelCancel
 	proxyListeners[handle] = listeners
 	tunnelMu.Unlock()
@@ -287,6 +289,7 @@ func turnProxyTunnelOff(virtualTunnelHandle int32) {
 	listeners := proxyListeners[virtualTunnelHandle]
 
 	delete(virtualTunnelHandles, virtualTunnelHandle)
+	dnsstatus.Unregister(virtualTunnelHandle)
 	delete(cancelFuncs, virtualTunnelHandle)
 	delete(proxyListeners, virtualTunnelHandle)
 

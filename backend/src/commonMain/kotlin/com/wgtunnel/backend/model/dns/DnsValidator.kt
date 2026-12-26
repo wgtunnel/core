@@ -8,6 +8,8 @@ enum class DnsEndpointProtocol {
     DOH,
     DOT,
     UDP,
+    /** The encrypted server the tunnel's DNS servers designate (DDR, RFC 9462), no endpoint */
+    DDR,
 }
 
 sealed class DnsValidationError {
@@ -22,6 +24,8 @@ sealed class DnsValidationError {
     data object InvalidPort : DnsValidationError()
 
     data object InvalidIpOrHost : DnsValidationError()
+
+    data object InvalidIp : DnsValidationError()
 }
 
 // Validates and normalizes user-entered DNS endpoints/suffixes, shared by every app's DNS
@@ -42,7 +46,8 @@ object DnsValidator {
         if (value.isEmpty()) return value
 
         return when (protocol) {
-            DnsEndpointProtocol.SYSTEM -> value
+            DnsEndpointProtocol.SYSTEM,
+            DnsEndpointProtocol.DDR -> value
             DnsEndpointProtocol.DOH -> normalizeDoH(value)
             DnsEndpointProtocol.DOT -> normalizeHostPort(value, DEFAULT_DOT_PORT)
             DnsEndpointProtocol.UDP -> normalizeHostPort(value, DEFAULT_DNS_PORT)
@@ -50,13 +55,16 @@ object DnsValidator {
     }
 
     fun validateEndpoint(protocol: DnsEndpointProtocol, endpoint: String?): Result {
-        if (protocol == DnsEndpointProtocol.SYSTEM) return Result.Valid
+        if (protocol == DnsEndpointProtocol.SYSTEM || protocol == DnsEndpointProtocol.DDR) {
+            return Result.Valid
+        }
 
         val value = endpoint?.trim().orEmpty()
         if (value.isEmpty()) return Result.Invalid(DnsValidationError.Empty)
 
         return when (protocol) {
-            DnsEndpointProtocol.SYSTEM -> Result.Valid
+            DnsEndpointProtocol.SYSTEM,
+            DnsEndpointProtocol.DDR -> Result.Valid
             DnsEndpointProtocol.DOH -> validateDoH(value)
             DnsEndpointProtocol.DOT -> validateHostPort(value, DEFAULT_DOT_PORT)
             DnsEndpointProtocol.UDP -> validateHostPort(value, DEFAULT_DNS_PORT)
@@ -91,6 +99,37 @@ object DnsValidator {
             // single-label special-use (.local) and normal multi-label suffixes
             if (!isValidSuffix(label)) {
                 return Result.Invalid(DnsValidationError.InvalidHost)
+            }
+        }
+        return Result.Valid
+    }
+
+    // Upstream resolvers are plain DNS servers given as literal IPs with an optional port. A
+    // hostname would need a resolver of its own, so it's rejected.
+    fun parseUpstreamResolvers(input: String?): List<String> =
+        input
+            ?.split(',', '\n', ' ')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.distinct()
+            .orEmpty()
+
+    fun normalizeUpstreamResolvers(input: String?): String =
+        parseUpstreamResolvers(input).joinToString(",") { normalizeHostPort(it, DEFAULT_DNS_PORT) }
+
+    fun validateUpstreamResolvers(input: String?): Result {
+        for (entry in parseUpstreamResolvers(input)) {
+            // Prefix lengths and IPv6 zones aren't valid server addresses
+            if (entry.contains('/') || entry.contains('%')) {
+                return Result.Invalid(DnsValidationError.InvalidIp)
+            }
+            if (DnsHostUtils.isIpAddress(entry)) continue
+            val (host, port) =
+                TunnelDnsConfig.splitHostPort(entry)
+                    ?: return Result.Invalid(DnsValidationError.InvalidIp)
+            if (!DnsHostUtils.isIpAddress(host)) return Result.Invalid(DnsValidationError.InvalidIp)
+            if (port == null || port !in 1..65535) {
+                return Result.Invalid(DnsValidationError.InvalidPort)
             }
         }
         return Result.Valid
