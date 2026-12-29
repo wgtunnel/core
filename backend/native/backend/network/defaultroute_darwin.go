@@ -4,8 +4,14 @@ package network
 
 import (
 	"net"
+	"net/netip"
+	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
+
+	"golang.org/x/net/route"
+	"golang.org/x/sys/unix"
 )
 
 // PhysicalDefault is the underlay default route, ignoring leftover utun defaults.
@@ -145,4 +151,78 @@ func withIndex(gw, ifName string) PhysicalDefault {
 		d.IfIndex = uint32(iface.Index)
 	}
 	return d
+}
+
+// RouteInterface is the interface the routing table sends dst out of, so a connection kept out of
+// the tunnel still reaches a network behind another interface (a second NIC, a VM bridge). 0 when
+// that's a tunnel or there's no route: the caller uses the default one then. It asks the routing
+// table directly (RTM_GET), as `route get` does, as it runs for every bypassed connection.
+func RouteInterface(dst netip.Addr) uint32 {
+	idx := routeGetIndex(dst.Unmap())
+	if idx == 0 {
+		return 0
+	}
+	iface, err := net.InterfaceByIndex(int(idx))
+	if err != nil || isTunnelIface(iface.Name) {
+		return 0
+	}
+	return idx
+}
+
+var routeSeq atomic.Int32
+
+// routeGetIndex is the interface index of the route to dst, or 0.
+func routeGetIndex(dst netip.Addr) uint32 {
+	var a route.Addr
+	switch {
+	case dst.Is4():
+		a = &route.Inet4Addr{IP: dst.As4()}
+	case dst.Is6():
+		a = &route.Inet6Addr{IP: dst.As16()}
+	default:
+		return 0
+	}
+	fd, err := unix.Socket(unix.AF_ROUTE, unix.SOCK_RAW, unix.AF_UNSPEC)
+	if err != nil {
+		return 0
+	}
+	defer unix.Close(fd)
+	// Only replies arrive, and every routing socket gets every message: a bound on the wait
+	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 1})
+	pid, seq := uintptr(os.Getpid()), int(routeSeq.Add(1))
+	req := route.RouteMessage{
+		Version: unix.RTM_VERSION,
+		Type:    unix.RTM_GET,
+		Flags:   unix.RTF_UP | unix.RTF_HOST,
+		ID:      pid,
+		Seq:     seq,
+		Addrs:   []route.Addr{unix.RTAX_DST: a},
+	}
+	b, err := req.Marshal()
+	if err != nil {
+		return 0
+	}
+	// No route comes back as an error here (ESRCH)
+	if _, err := unix.Write(fd, b); err != nil {
+		return 0
+	}
+	buf := make([]byte, 2048)
+	for {
+		n, err := unix.Read(fd, buf)
+		if err != nil {
+			return 0
+		}
+		msgs, err := route.ParseRIB(route.RIBTypeRoute, buf[:n])
+		if err != nil {
+			continue
+		}
+		for _, m := range msgs {
+			if rm, ok := m.(*route.RouteMessage); ok && rm.Type == unix.RTM_GET && rm.ID == pid && rm.Seq == seq {
+				if rm.Err != nil {
+					return 0
+				}
+				return uint32(rm.Index)
+			}
+		}
+	}
 }

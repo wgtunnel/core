@@ -352,7 +352,10 @@ func bestPhysicalUnderlay(ctx context.Context, wifiClient *wifi.Client, prev Net
 		return NetworkInfo{Type: NetworkDisconnected}, err
 	}
 
-	fallback := NetworkInfo{Type: NetworkDisconnected}
+	// Only Wi-Fi or Ethernet here. No default route leads anywhere at this point, so any other
+	// link with an address, like a Docker bridge while Wi-Fi reconnects after a resume, is a
+	// local network, not the way out. A bridge or modem that holds the default route is picked
+	// by the default route path once it has one.
 	for _, link := range links {
 		attrs := link.Attrs()
 		if attrs.Flags&net.FlagUp == 0 {
@@ -369,12 +372,6 @@ func bestPhysicalUnderlay(ctx context.Context, wifiClient *wifi.Client, prev Net
 		if isPhysicalType(info.Type) {
 			return info, nil
 		}
-		if fallback.Type == NetworkDisconnected {
-			fallback = info
-		}
-	}
-	if fallback.Type != NetworkDisconnected {
-		return fallback, nil
 	}
 	return NetworkInfo{Type: NetworkDisconnected}, nil
 }

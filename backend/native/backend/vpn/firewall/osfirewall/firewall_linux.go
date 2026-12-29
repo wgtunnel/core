@@ -10,6 +10,7 @@
 package osfirewall
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/expr"
+	"github.com/mdlayher/netlink"
 	"github.com/wgtunnel/backend/instance"
 	"github.com/wgtunnel/backend/ipstack"
 	"github.com/wgtunnel/backend/log"
@@ -53,6 +55,13 @@ const (
 	// Hook chains in our private table
 	chainNameInput  = "input"
 	chainNameOutput = "output"
+	// Forwarded traffic, from containers and VMs: it never passes input or output, so without
+	// this chain it would leave past the kill switch.
+	chainNameForward = "forward"
+	// Forwarded traffic from an allowed range jumps here, and passes if it is to one too: two
+	// rules a range rather than one a pair, which a few hundred ranges would make tens of
+	// thousands of
+	chainNameLocalPass = "local-pass"
 
 	legacyTableFilter      = "filter"
 	legacyTableNat         = "nat"
@@ -80,12 +89,18 @@ type LinuxFirewall struct {
 	blockedV4 atomic.Bool
 	blockedV6 atomic.Bool
 
-	localAddrRules []*nftables.Rule            // For tracking AllowedLocalNetworks rules
-	localNets      []netip.Prefix              // allowed local networks, applied whenever blocking
-	tunnelExcepts  []netip.Prefix              // the active tunnel's DisallowedIPs, applied with localNets
-	tunnelRules    map[string][]*nftables.Rule // For tracking iface tunnel bypass rules
+	localAddrRules []*nftables.Rule // For tracking AllowedLocalNetworks rules
+	localNets      []netip.Prefix   // local networks the kill switch lets through
+	scope          firewall.Scope   // what the active tunnel routes, see firewall.Outside
+	appliedPass    []netip.Prefix   // what the accept rules in place let through
+	// ksNets is KillSwitchNetworks, kept current under mu and read without it: the split engines
+	// ask on every decision, and mu is held through whole nft batches
+	ksNets      atomic.Pointer[[]netip.Prefix]
+	tunnelRules map[string][]*nftables.Rule // For tracking iface tunnel bypass rules
 
 	proxyInbound      map[int32][]firewall.InboundPort // proxy listeners open to the local network
+	hairpin           []string                         // bridges whose same-bridge forwarding is accepted
+	hairpinStop       chan struct{}                    // closes the bridge watch, nil when none runs
 	proxyInboundRules []*nftables.Rule
 
 	// tables an earlier process left, until taken over or removed
@@ -97,12 +112,15 @@ func (f *LinuxFirewall) IsPersistent() bool {
 }
 
 func (f *LinuxFirewall) SetPersist(enabled bool) {
-	f.persistKillSwitch.Store(enabled)
+	// The split engines follow the flag through change notices alone
+	if f.persistKillSwitch.Swap(enabled) != enabled {
+		firewall.NotifyChange()
+	}
 }
 
 func New() (firewall.Firewall, error) {
 	useInstanceNames()
-	conn, err := nftables.New()
+	conn, err := nftables.New(nftables.WithSockOptions(largeBuffers))
 	if err != nil {
 		return nil, fmt.Errorf("nftables connection: %w", err)
 	}
@@ -155,35 +173,11 @@ func (f *LinuxFirewall) AddTunnelBypasses(iface string) error {
 
 	for _, table := range f.getTables() {
 		outputChain, err := getChainFromTable(f.conn, table.Filter, chainNameOutput)
-		inputChain, _ := getChainFromTable(f.conn, table.Filter, chainNameInput)
 		if err != nil {
 			return fmt.Errorf("get output chain: %w", err)
 		}
 
-		// allow input for DNS boostrap
-		stateRule := &nftables.Rule{
-			Table: table.Filter,
-			Chain: inputChain,
-			Exprs: []expr.Any{
-				&expr.Ct{Key: expr.CtKeySTATE, Register: 1},
-				&expr.Bitwise{
-					SourceRegister: 1,
-					DestRegister:   1,
-					Len:            4,
-					Mask:           []byte{0x06, 0x00, 0x00, 0x00}, // ESTABLISHED (2) | RELATED (4)
-					Xor:            []byte{0x00, 0x00, 0x00, 0x00},
-				},
-				&expr.Cmp{
-					Op:       expr.CmpOpNeq,
-					Register: 1,
-					Data:     []byte{0x00, 0x00, 0x00, 0x00},
-				},
-				&expr.Counter{},
-				&expr.Verdict{Kind: expr.VerdictAccept},
-			},
-		}
-		f.conn.InsertRule(stateRule)
-		newRules = append(newRules, stateRule)
+		// Replies come in through the kill switch's own established rule (addKillSwitchRules)
 
 		// add tunnel interface bypass rule
 		tunnelBypassRule := tunnelOifAcceptRule(table.Filter, outputChain, iface)
@@ -191,6 +185,16 @@ func (f *LinuxFirewall) AddTunnelBypasses(iface string) error {
 		if existing == nil {
 			f.conn.InsertRule(tunnelBypassRule)
 			newRules = append(newRules, tunnelBypassRule)
+		}
+
+		// A container's or VM's traffic into the tunnel, and back
+		if fwd, err := getChainFromTable(f.conn, table.Filter, chainNameForward); err == nil {
+			for _, rule := range tunnelForwardRules(table.Filter, fwd, iface) {
+				if existing, _ := findRule(f.conn, rule); existing == nil {
+					f.conn.InsertRule(rule)
+					newRules = append(newRules, rule)
+				}
+			}
 		}
 	}
 
@@ -241,6 +245,11 @@ func (f *LinuxFirewall) removeTunnelBypasses(iface string) error {
 			continue
 		}
 		f.deleteMatchingRule(tunnelOifAcceptRule(table.Filter, outputChain, iface))
+		if fwd, err := getChainFromTable(f.conn, table.Filter, chainNameForward); err == nil {
+			for _, rule := range tunnelForwardRules(table.Filter, fwd, iface) {
+				f.deleteMatchingRule(rule)
+			}
+		}
 	}
 
 	if err := f.conn.Flush(); err != nil {
@@ -286,9 +295,10 @@ func (f *LinuxFirewall) deleteMatchingRule(template *nftables.Rule) {
 	}
 }
 
-func (f *LinuxFirewall) Disable() error {
+func (f *LinuxFirewall) doDisable() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	defer f.refreshKillSwitchNetworks()
 	// No IsEnabled shortcut, the tables may belong to an earlier process.
 	for _, family := range []nftables.TableFamily{nftables.TableFamilyIPv4, nftables.TableFamilyIPv6} {
 		if err := deleteTableIfExists(f.conn, family, tableName); err != nil {
@@ -301,6 +311,9 @@ func (f *LinuxFirewall) Disable() error {
 
 	f.localAddrRules = nil
 	f.proxyInboundRules = nil
+	f.stopHairpinWatch()
+	f.hairpin = nil
+	f.appliedPass = nil
 	f.tunnelRules = make(map[string][]*nftables.Rule)
 	f.nft4.Filter, f.nft4.Nat = nil, nil
 	if f.nft6 != nil {
@@ -313,15 +326,16 @@ func (f *LinuxFirewall) Disable() error {
 	f.tunnelReqV6.Store(false)
 	f.persistKillSwitch.Store(false)
 	f.leftover = false
-	f.tunnelExcepts = nil
+	f.scope = firewall.Scope{}
 
 	log.Debug(tag, "Firewall cleaned up and kill switch disabled")
 	return nil
 }
 
-func (f *LinuxFirewall) AllowLocalNetworks(prefixes []netip.Prefix) error {
+func (f *LinuxFirewall) doAllowLocalNetworks(prefixes []netip.Prefix) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	defer f.refreshKillSwitchNetworks()
 	f.localNets = append([]netip.Prefix(nil), prefixes...)
 	f.removeLocalAddrRules()
 	if !f.IsEnabled() {
@@ -331,10 +345,19 @@ func (f *LinuxFirewall) AllowLocalNetworks(prefixes []netip.Prefix) error {
 	return f.applyLocalNets()
 }
 
-func (f *LinuxFirewall) SetTunnelExceptions(prefixes []netip.Prefix) error {
+func (f *LinuxFirewall) SetTunnelScope(s firewall.Scope) error {
+	err := f.setTunnelScope(s)
+	// The kill switch's pass set follows the scope: the engines re-decide against it now.
+	// Outside the lock, as they read the firewall.
+	firewall.NotifyChange()
+	return err
+}
+
+func (f *LinuxFirewall) setTunnelScope(s firewall.Scope) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.tunnelExcepts = append([]netip.Prefix(nil), prefixes...)
+	defer f.refreshKillSwitchNetworks()
+	f.scope = s
 	f.removeLocalAddrRules()
 	if !f.IsEnabled() {
 		return nil
@@ -343,13 +366,28 @@ func (f *LinuxFirewall) SetTunnelExceptions(prefixes []netip.Prefix) error {
 }
 
 func (f *LinuxFirewall) allowedNets() []netip.Prefix {
-	return append(append([]netip.Prefix(nil), f.localNets...), f.tunnelExcepts...)
+	ks := f.persistKillSwitch.Load()
+	var out []netip.Prefix
+	if req := f.tunnelReqV4.Load(); req || ks {
+		out = append(out, firewall.Outside(true, f.scope, f.localNets, ks, req)...)
+	}
+	if req := f.tunnelReqV6.Load(); req || ks {
+		out = append(out, firewall.Outside(false, f.scope, f.localNets, ks, req)...)
+	}
+	return out
 }
 
 // applyLocalNets adds accept rules for localNets and the tunnel's exceptions on every blocking
 // table.
-func (f *LinuxFirewall) applyLocalNets() error {
+func (f *LinuxFirewall) applyLocalNets() (err error) {
 	prefixes := f.allowedNets()
+	// Recorded once the rules are in, so a failed attempt is made again on the next reconcile
+	f.appliedPass = nil
+	defer func() {
+		if err == nil {
+			f.appliedPass = prefixes
+		}
+	}()
 	if len(prefixes) == 0 {
 		return nil
 	}
@@ -358,18 +396,30 @@ func (f *LinuxFirewall) applyLocalNets() error {
 	// on the table of its own family. The kernel accepts the other family's
 	// payload compare, but that compare does not match the addresses.
 	for _, table := range f.getTables() {
-		for _, chainName := range []string{chainNameInput, chainNameOutput} {
+		for _, chainName := range []string{chainNameInput, chainNameOutput, chainNameForward} {
 			chain, err := getChainFromTable(f.conn, table.Filter, chainName)
 			if err != nil {
 				return fmt.Errorf("get %s chain: %w", chainName, err)
 			}
 
-			dropTemplate := createDropRule(table.Filter, chain)
-			existingDrop, err := findRule(f.conn, dropTemplate)
+			// Read once, not per rule: a few hundred ranges would take minutes
+			inChain, err := f.conn.GetRules(table.Filter, chain)
 			if err != nil {
-				return fmt.Errorf("find drop rule: %w", err)
+				return fmt.Errorf("get %s rules: %w", chainName, err)
 			}
-			if existingDrop != nil {
+			var pass *nftables.Chain
+			var inPass []*nftables.Rule
+			if chainName == chainNameForward {
+				// Made here, not with the table, so tables an earlier version left get it too
+				pass = f.conn.AddChain(&nftables.Chain{Name: chainNameLocalPass, Table: table.Filter})
+				if err := f.conn.Flush(); err != nil {
+					return fmt.Errorf("add %s chain: %w", chainNameLocalPass, err)
+				}
+				if inPass, err = f.conn.GetRules(table.Filter, pass); err != nil {
+					return fmt.Errorf("get %s rules: %w", chainNameLocalPass, err)
+				}
+			}
+			if existingDrop := matchRule(inChain, createDropRule(table.Filter, chain)); existingDrop != nil {
 				f.conn.DelRule(existingDrop)
 			}
 
@@ -380,14 +430,44 @@ func (f *LinuxFirewall) applyLocalNets() error {
 				if prefix.Addr().Is6() && !f.v6Available {
 					continue
 				}
-				rule, err := createRangeRule(table.Filter, chain, prefix, expr.VerdictAccept)
-				if err != nil {
-					return fmt.Errorf("create bypass rule for %v: %w", prefix, err)
+				// Forwarded traffic passes only between two allowed ranges, a guest on its
+				// private network and the LAN, both ways. Matching one end alone would let
+				// a guest's private source address carry it to the internet. From an allowed
+				// range it jumps to the local pass chain, which accepts it to one.
+				var rules []*nftables.Rule
+				if chainName == chainNameForward {
+					from, err := rangeRule(table.Filter, chain, prefix, expr.VerdictAccept, true)
+					if err != nil {
+						return fmt.Errorf("create forward rule for %v: %w", prefix, err)
+					}
+					from.Exprs[len(from.Exprs)-1] = &expr.Verdict{Kind: expr.VerdictJump, Chain: chainNameLocalPass}
+					to, err := createRangeRule(table.Filter, pass, prefix, expr.VerdictAccept)
+					if err != nil {
+						return fmt.Errorf("create forward rule for %v: %w", prefix, err)
+					}
+					for _, r := range []*nftables.Rule{to, from} {
+						in := inChain
+						if r.Chain == pass {
+							in = inPass
+						}
+						if matchRule(in, r) == nil {
+							f.conn.AddRule(r)
+							f.localAddrRules = append(f.localAddrRules, r)
+						}
+					}
+					continue
+				} else {
+					rule, err := createRangeRule(table.Filter, chain, prefix, expr.VerdictAccept)
+					if err != nil {
+						return fmt.Errorf("create bypass rule for %v: %w", prefix, err)
+					}
+					rules = append(rules, rule)
 				}
-				existing, _ := findRule(f.conn, rule)
-				if existing == nil {
-					f.conn.AddRule(rule)
-					f.localAddrRules = append(f.localAddrRules, rule)
+				for _, rule := range rules {
+					if matchRule(inChain, rule) == nil {
+						f.conn.AddRule(rule)
+						f.localAddrRules = append(f.localAddrRules, rule)
+					}
 				}
 			}
 
@@ -404,9 +484,10 @@ func (f *LinuxFirewall) applyLocalNets() error {
 	return nil
 }
 
-func (f *LinuxFirewall) RemoveLocalNetworks() error {
+func (f *LinuxFirewall) doRemoveLocalNetworks() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	defer f.refreshKillSwitchNetworks()
 	f.localNets = nil
 	f.removeLocalAddrRules()
 	if !f.IsEnabled() {
@@ -421,13 +502,50 @@ func (f *LinuxFirewall) removeLocalAddrRules() {
 	if len(f.localAddrRules) == 0 {
 		return
 	}
+	f.appliedPass = nil
+	// Each chain read once, not per rule
+	read := map[*nftables.Chain][]*nftables.Rule{}
 	for _, rule := range f.localAddrRules {
-		f.deleteMatchingRule(rule)
+		in, ok := read[rule.Chain]
+		if !ok {
+			var err error
+			if in, err = f.conn.GetRules(rule.Table, rule.Chain); err != nil {
+				log.Error(tag, "Failed to read chain %s: %v", rule.Chain.Name, err)
+			}
+			read[rule.Chain] = in
+		}
+		if existing := matchRule(in, rule); existing != nil {
+			if err := f.conn.DelRule(existing); err != nil {
+				log.Error(tag, "Failed to delete rule in chain %s: %v", rule.Chain.Name, err)
+			}
+		}
 	}
 	f.localAddrRules = nil
 	if err := f.conn.Flush(); err != nil {
 		log.Error(tag, "Flush after removing local addr rules: %v", err)
 	}
+}
+
+func (f *LinuxFirewall) KillSwitchNetworks() []netip.Prefix {
+	if p := f.ksNets.Load(); p != nil {
+		return slices.Clone(*p)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return firewall.KillSwitchOutside(f.scope, f.localNets, f.tunnelReqV4.Load(), f.tunnelReqV6.Load())
+}
+
+// refreshKillSwitchNetworks recomputes KillSwitchNetworks after one of its inputs changed.
+// Caller holds mu.
+func (f *LinuxFirewall) refreshKillSwitchNetworks() {
+	v := firewall.KillSwitchOutside(f.scope, f.localNets, f.tunnelReqV4.Load(), f.tunnelReqV6.Load())
+	f.ksNets.Store(&v)
+}
+
+func (f *LinuxFirewall) LocalNetworks() []netip.Prefix {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.localNets)
 }
 
 func (f *LinuxFirewall) IsAllowLocalNetworksEnabled() bool {
@@ -533,6 +651,25 @@ func createTableIfNotExist(c *nftables.Conn, family nftables.TableFamily, name s
 }
 
 // getChainFromTable returns the chain if it exists.
+// largeBuffers lets one batch carry a few thousand rules: netlink refuses a batch larger than the
+// socket's send buffer, and the kernel's echo of every rule added fills the receive one. Forced
+// past the system's limit where the process may (CAP_NET_ADMIN), else as large as it allows.
+func largeBuffers(c *netlink.Conn) error {
+	const size = 8 << 20
+	rc, err := c.SyscallConn()
+	if err != nil {
+		return nil
+	}
+	_ = rc.Control(func(fd uintptr) {
+		for _, o := range [][2]int{{unix.SO_SNDBUFFORCE, unix.SO_SNDBUF}, {unix.SO_RCVBUFFORCE, unix.SO_RCVBUF}} {
+			if unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, o[0], size) != nil {
+				_ = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, o[1], size)
+			}
+		}
+	})
+	return nil
+}
+
 func getChainFromTable(c *nftables.Conn, table *nftables.Table, name string) (*nftables.Chain, error) {
 	chains, err := c.ListChainsOfTableFamily(table.Family)
 	if err != nil {
@@ -638,7 +775,20 @@ func findRule(conn *nftables.Conn, rule *nftables.Rule) (*nftables.Rule, error) 
 	if err != nil {
 		return nil, fmt.Errorf("get rules: %w", err)
 	}
+	return matchRule(rules, rule), nil
+}
+
+// matchRule is the rule in rules that rule describes, nil if none, as findRule matches.
+func matchRule(rules []*nftables.Rule, rule *nftables.Rule) *nftables.Rule {
 	for _, r := range rules {
+		// A tagged rule is found by its tag: the library reads some expressions back without
+		// them, like the socket match, so comparing those would never match.
+		if len(rule.UserData) > 0 {
+			if bytes.Equal(r.UserData, rule.UserData) {
+				return r
+			}
+			continue
+		}
 		if len(r.Exprs) != len(rule.Exprs) {
 			continue
 		}
@@ -653,14 +803,73 @@ func findRule(conn *nftables.Conn, rule *nftables.Rule) (*nftables.Rule, error) 
 			}
 		}
 		if match {
-			return r, nil
+			return r
 		}
 	}
-	return nil, nil
+	return nil
 }
 
 // reconcile brings actual nftables enforcement in line with the active tunnel and kill switch requirements
 func (f *LinuxFirewall) reconcile() error {
+	if err := f.reconcileFamilies(); err != nil {
+		return err
+	}
+	// The kill switch or the tunnel's requirement changing changes what may pass, see
+	// firewall.Outside. Between the delete and the add nothing extra passes.
+	if f.IsEnabled() {
+		f.startHairpinWatch()
+		f.syncHairpin()
+	} else {
+		f.stopHairpinWatch()
+		f.hairpin = nil
+	}
+	if f.IsEnabled() && !slices.Equal(f.allowedNets(), f.appliedPass) {
+		f.removeLocalAddrRules()
+		if err := f.applyLocalNets(); err != nil {
+			return fmt.Errorf("allow outside ranges: %w", err)
+		}
+	}
+	return f.syncAppBypass()
+}
+
+// syncAppBypass lets the split tunneling engine's bypass sockets out while only a full tunnel's
+// requirement blocks: bypassed apps work with the kill switch off. With the kill switch on they're
+// dropped, and reach only local networks through those accept rules. The engine drops them too;
+// this is the kernel's half.
+func (f *LinuxFirewall) syncAppBypass() error {
+	allow := !f.persistKillSwitch.Load()
+	changed := false
+	for _, table := range f.getTables() {
+		out, err := getChainFromTable(f.conn, table.Filter, chainNameOutput)
+		if err != nil {
+			return fmt.Errorf("get output chain: %w", err)
+		}
+		rule := createFwmarkRule(table.Filter, out, mark.LinuxAppBypassMarkNum)
+		existing, err := findRule(f.conn, rule)
+		if err != nil {
+			return fmt.Errorf("find app bypass rule: %w", err)
+		}
+		switch {
+		case allow && existing == nil:
+			f.conn.InsertRule(rule)
+			changed = true
+		case !allow && existing != nil:
+			if err := f.conn.DelRule(existing); err != nil {
+				return fmt.Errorf("delete app bypass rule: %w", err)
+			}
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if err := f.conn.Flush(); err != nil {
+		return fmt.Errorf("flush app bypass rule: %w", err)
+	}
+	return nil
+}
+
+func (f *LinuxFirewall) reconcileFamilies() error {
 	persist := f.persistKillSwitch.Load()
 	wantV4 := f.tunnelReqV4.Load() || persist
 	wantV6 := f.tunnelReqV6.Load() || persist
@@ -676,6 +885,9 @@ func (f *LinuxFirewall) reconcile() error {
 	if len(tables) == 0 {
 		return nil
 	}
+	// A new table's forward chain has no bridge rules yet: the next sync adds them to every
+	// table, rather than skipping as the bridges are unchanged
+	f.hairpin = nil
 
 	if f.leftover {
 		if err := f.takeOverLeftover(tables); err != nil {
@@ -710,6 +922,13 @@ func (f *LinuxFirewall) reconcile() error {
 		})
 		if err != nil {
 			return fmt.Errorf("create output chain: %w", err)
+		}
+		_, err = getOrCreateChain(f.conn, chainInfo{
+			t, chainNameForward, nftables.ChainTypeFilter,
+			nftables.ChainHookForward, nftables.ChainPriorityFilter, &polAccept,
+		})
+		if err != nil {
+			return fmt.Errorf("create forward chain: %w", err)
 		}
 	}
 
@@ -875,6 +1094,9 @@ func (f *LinuxFirewall) releaseFamily(family nftables.TableFamily) {
 		} else {
 			log.Error(tag, "Failed to get output chain releasing %v kill switch: %v", family, err)
 		}
+		if fwdChain, err := getChainFromTable(f.conn, table.Filter, chainNameForward); err == nil {
+			f.deleteMatchingRule(createDropRule(table.Filter, fwdChain))
+		}
 		if err := f.conn.Flush(); err != nil {
 			log.Error(tag, "Flush after releasing %v kill switch: %v", family, err)
 		}
@@ -888,14 +1110,26 @@ func (f *LinuxFirewall) releaseFamily(family nftables.TableFamily) {
 }
 
 func (f *LinuxFirewall) SetTunnelRequirement(v4, v6 bool) error {
+	// Routers set it on every change, mostly to what it was
+	changed := f.tunnelReqV4.Load() != v4 || f.tunnelReqV6.Load() != v6
+	err := f.setTunnelRequirement(v4, v6)
+	if changed {
+		// The kill switch's pass set follows the requirement too, see SetTunnelScope
+		firewall.NotifyChange()
+	}
+	return err
+}
+
+func (f *LinuxFirewall) setTunnelRequirement(v4, v6 bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	defer f.refreshKillSwitchNetworks()
 	f.tunnelReqV4.Store(v4)
 	f.tunnelReqV6.Store(v6)
 	return f.reconcile()
 }
 
-func (f *LinuxFirewall) SetIndependentLockdown(enabled bool) error {
+func (f *LinuxFirewall) doSetIndependentLockdown(enabled bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.persistKillSwitch.Store(enabled)
@@ -954,7 +1188,11 @@ func (f *LinuxFirewall) addKillSwitchRules(tables []*nftable) error {
 			return err
 		}
 
-		if err := f.addVirtIfaceAccept(table.Filter, inputChain); err != nil {
+		if err := f.addNDPAccept(table, inputChain); err != nil {
+			return err
+		}
+
+		if err := f.addRulesOnce(dhcpRules(table, inputChain)); err != nil {
 			return err
 		}
 
@@ -970,6 +1208,10 @@ func (f *LinuxFirewall) addKillSwitchRules(tables []*nftable) error {
 
 		// allow loopback on output
 		if err := f.addLoopbackRule(table.Filter, outputChain); err != nil {
+			return err
+		}
+
+		if err := f.addNDPAccept(table, outputChain); err != nil {
 			return err
 		}
 
@@ -994,12 +1236,25 @@ func (f *LinuxFirewall) addKillSwitchRules(tables []*nftable) error {
 			f.conn.InsertRule(bootstrapRule)
 		}
 
-		if err := f.addVirtIfaceAccept(table.Filter, outputChain); err != nil {
+		if err := f.addRulesOnce(dhcpRules(table, outputChain)); err != nil {
+			return err
+		}
+		if err := f.addRulesOnce([]*nftables.Rule{icmpErrorRule(table, outputChain)}); err != nil {
 			return err
 		}
 
 		// drop everything else
 		if err := f.addDropRule(table.Filter, outputChain); err != nil {
+			return err
+		}
+
+		// Forwarded traffic passes only into and out of the tunnel (AddTunnelBypasses), within
+		// one bridge (syncHairpin) and to what the accept rules allow (applyLocalNets).
+		fwdChain, err := getChainFromTable(f.conn, table.Filter, chainNameForward)
+		if err != nil {
+			return fmt.Errorf("get forward chain: %w", err)
+		}
+		if err := f.addDropRule(table.Filter, fwdChain); err != nil {
 			return err
 		}
 	}
@@ -1020,44 +1275,6 @@ func (f *LinuxFirewall) addTunnelInterfaceRule(iface string, table *nftables.Tab
 		f.conn.InsertRule(tunnelBypassRule)
 	}
 	return nil
-}
-
-func (f *LinuxFirewall) addVirtIfaceAccept(table *nftables.Table, chain *nftables.Chain) error {
-	for _, rule := range virtIfaceAcceptRules(table, chain) {
-		// A prior enable of this family may not have been fully undone by releaseFamily
-		// (which only removes the DROP rules), so guard against re-adding a duplicate on
-		// a later re-enable.
-		existing, err := findRule(f.conn, rule)
-		if err != nil {
-			return fmt.Errorf("find virt iface accept rule: %w", err)
-		}
-		if existing == nil {
-			f.conn.InsertRule(rule)
-		}
-	}
-	return nil
-}
-
-func virtIfaceAcceptRules(table *nftables.Table, chain *nftables.Chain) []*nftables.Rule {
-	key := getIfKeyForChain(chain)
-	var rules []*nftables.Rule
-	for _, pfx := range []string{"docker", "virbr", "veth", "br-", "lxc", "cni-", "podman", "flannel"} {
-		rules = append(rules, &nftables.Rule{
-			Table: table,
-			Chain: chain,
-			Exprs: []expr.Any{
-				&expr.Meta{Key: key, Register: 1},
-				&expr.Cmp{
-					Op:       expr.CmpOpEq,
-					Register: 1,
-					Data:     []byte(pfx),
-				},
-				&expr.Counter{},
-				&expr.Verdict{Kind: expr.VerdictAccept},
-			},
-		})
-	}
-	return rules
 }
 
 // takeOverLeftover swaps the tables an earlier process left for this process's base
@@ -1089,18 +1306,30 @@ func (f *LinuxFirewall) takeOverLeftover(tables []*nftable) error {
 
 		f.conn.InsertRule(loopbackRule(t, in))
 		f.conn.InsertRule(establishedRule(t, in))
-		for _, r := range virtIfaceAcceptRules(t, in) {
+		if table.Proto == nftables.TableFamilyIPv6 {
+			f.conn.InsertRule(ndpRule(t, in))
+		}
+		for _, r := range dhcpRules(&nftable{Proto: table.Proto, Filter: t}, in) {
 			f.conn.InsertRule(r)
 		}
 		f.conn.AddRule(createDropRule(t, in))
 
 		f.conn.InsertRule(loopbackRule(t, out))
+		if table.Proto == nftables.TableFamilyIPv6 {
+			f.conn.InsertRule(ndpRule(t, out))
+		}
 		f.conn.InsertRule(createFwmarkRule(t, out, mark.LinuxBypassMarkNum))
 		f.conn.InsertRule(createFwmarkRule(t, out, mark.LinuxBootstrapMarkNum))
-		for _, r := range virtIfaceAcceptRules(t, out) {
+		for _, r := range dhcpRules(&nftable{Proto: table.Proto, Filter: t}, out) {
 			f.conn.InsertRule(r)
 		}
+		f.conn.InsertRule(icmpErrorRule(&nftable{Proto: table.Proto, Filter: t}, out))
 		f.conn.AddRule(createDropRule(t, out))
+		fwd := f.conn.AddChain(&nftables.Chain{
+			Name: chainNameForward, Table: t, Type: nftables.ChainTypeFilter,
+			Hooknum: nftables.ChainHookForward, Priority: nftables.ChainPriorityFilter, Policy: &polAccept,
+		})
+		f.conn.AddRule(createDropRule(t, fwd))
 	}
 
 	if err := f.conn.Flush(); err != nil {
@@ -1108,6 +1337,46 @@ func (f *LinuxFirewall) takeOverLeftover(tables []*nftable) error {
 	}
 	log.Debug(tag, "Took over kill switch tables left by a previous run")
 	return nil
+}
+
+// addNDPAccept lets IPv6 neighbor discovery through an IPv6 table's chain. Without it the host
+// can't find the link addresses of its gateway or neighbors once their cache entries expire, which
+// breaks everything the kill switch lets out over native IPv6: peer endpoints, local networks and
+// bypassed apps. NDP never leaves the link.
+func (f *LinuxFirewall) addNDPAccept(table *nftable, chain *nftables.Chain) error {
+	if table.Proto != nftables.TableFamilyIPv6 {
+		return nil
+	}
+	rule := ndpRule(table.Filter, chain)
+	existing, err := findRule(f.conn, rule)
+	if err != nil {
+		return fmt.Errorf("find NDP rule: %w", err)
+	}
+	if existing == nil {
+		f.conn.InsertRule(rule)
+	}
+	return nil
+}
+
+// ndpRule accepts ICMPv6 router solicitation and advertisement, neighbor solicitation and
+// advertisement, and redirect (types 133-137) with hop limit 255, which only a packet from the
+// same link can carry (RFC 4861).
+func ndpRule(table *nftables.Table, chain *nftables.Chain) *nftables.Rule {
+	return &nftables.Rule{
+		Table: table,
+		Chain: chain,
+		Exprs: []expr.Any{
+			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_ICMPV6}},
+			// Hop limit, byte 7 of the IPv6 header
+			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseNetworkHeader, Offset: 7, Len: 1},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{255}},
+			&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 0, Len: 1},
+			&expr.Range{Op: expr.CmpOpEq, Register: 1, FromData: []byte{133}, ToData: []byte{137}},
+			&expr.Counter{},
+			&expr.Verdict{Kind: expr.VerdictAccept},
+		},
+	}
 }
 
 func (f *LinuxFirewall) addLoopbackRule(table *nftables.Table, chain *nftables.Chain) error {
@@ -1211,6 +1480,17 @@ func createRangeRule(
 	rng netip.Prefix,
 	decision expr.VerdictKind,
 ) (*nftables.Rule, error) {
+	return rangeRule(table, chain, rng, decision, false)
+}
+
+// rangeRule matches the destination address in rng, or the source address with src.
+func rangeRule(
+	table *nftables.Table,
+	chain *nftables.Chain,
+	rng netip.Prefix,
+	decision expr.VerdictKind,
+	src bool,
+) (*nftables.Rule, error) {
 	var loadExpr expr.Any
 	var maskLen uint32
 	var mask []byte
@@ -1222,6 +1502,9 @@ func createRangeRule(
 		if err != nil {
 			return nil, fmt.Errorf("newLoadDaddrExpr: %w", err)
 		}
+		if src {
+			loadExpr.(*expr.Payload).Offset = 12
+		}
 		maskLen = 4
 		mask = maskOf(rng)
 		xor = []byte{0x00, 0x00, 0x00, 0x00}
@@ -1229,6 +1512,9 @@ func createRangeRule(
 		loadExpr, err = newLoadDaddrExpr(nftables.TableFamilyIPv6, 1)
 		if err != nil {
 			return nil, fmt.Errorf("newLoadDaddrExpr: %w", err)
+		}
+		if src {
+			loadExpr.(*expr.Payload).Offset = 8
 		}
 		maskLen = 16
 		bits := rng.Bits()
@@ -1316,6 +1602,9 @@ func (f *LinuxFirewall) addWireGuardInbound(tables []*nftable) {
 	}
 }
 
+// wireGuardInboundTag identifies wireGuardInboundRule, see findRule.
+const wireGuardInboundTag = "wgtunnel:wg-inbound"
+
 // wireGuardInboundRule accepts UDP delivered to a socket with the bypass mark, which only
 // our WireGuard binds set. Other apps can't set a mark without CAP_NET_ADMIN.
 func wireGuardInboundRule(table *nftables.Table, chain *nftables.Chain) *nftables.Rule {
@@ -1326,8 +1615,9 @@ func wireGuardInboundRule(table *nftables.Table, chain *nftables.Chain) *nftable
 	binary.LittleEndian.PutUint32(markBytes, mark.LinuxBypassMarkNum)
 
 	return &nftables.Rule{
-		Table: table,
-		Chain: chain,
+		Table:    table,
+		Chain:    chain,
+		UserData: []byte(wireGuardInboundTag),
 		Exprs: []expr.Any{
 			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 1},
 			&expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: []byte{unix.IPPROTO_UDP}},
@@ -1430,4 +1720,45 @@ func deleteHookRule(conn *nftables.Conn, table *nftables.Table, fromChain *nftab
 	}
 	conn.DelRule(existing)
 	return nil
+}
+
+// The kill switch and local network changes, reported to firewall.OnChange after the lock is
+// released. Turning the kill switch on is reported before the rules change as well, so per-app
+// split tunneling cuts its bypassed connections first and none of them is open while the rules
+// go in.
+func (f *LinuxFirewall) SetIndependentLockdown(enabled bool) error {
+	// A failed change goes back to the earlier state, so the app can show the kill switch as it
+	// really is. Reapplying also clears rules a failed enable left part way. A failed disable
+	// stays on.
+	prev := f.persistKillSwitch.Load()
+	if enabled {
+		f.persistKillSwitch.Store(true)
+		firewall.NotifyChange()
+	}
+	err := f.doSetIndependentLockdown(enabled)
+	if err != nil && prev != enabled {
+		if rerr := f.doSetIndependentLockdown(prev); rerr != nil {
+			log.Error(tag, "restore kill switch state: %v", rerr)
+		}
+	}
+	firewall.NotifyChange()
+	return err
+}
+
+func (f *LinuxFirewall) AllowLocalNetworks(prefixes []netip.Prefix) error {
+	err := f.doAllowLocalNetworks(prefixes)
+	firewall.NotifyChange()
+	return err
+}
+
+func (f *LinuxFirewall) RemoveLocalNetworks() error {
+	err := f.doRemoveLocalNetworks()
+	firewall.NotifyChange()
+	return err
+}
+
+func (f *LinuxFirewall) Disable() error {
+	err := f.doDisable()
+	firewall.NotifyChange()
+	return err
 }

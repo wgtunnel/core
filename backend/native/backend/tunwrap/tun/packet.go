@@ -28,6 +28,38 @@ type parsedPacket struct {
 	Payload      []byte
 }
 
+// dnsCandidate reports whether packet is TCP or UDP to port 53 or 853, the only packets the
+// wrapper acts on, reading the header in place. Its checks are parseIPPacket's, so anything it
+// turns away would have failed to parse or been passed anyway. Runs on every packet, so it must
+// not allocate.
+func dnsCandidate(packet []byte) bool {
+	var proto uint8
+	var portOff int
+	switch {
+	case len(packet) < ipHeaderMinLen:
+		return false
+	case packet[0]>>4 == 4:
+		ihl := int(packet[0]&0x0f) * 4
+		if ihl < ipHeaderMinLen || len(packet) < ihl+4 {
+			return false
+		}
+		proto, portOff = packet[9], ihl+2
+	case packet[0]>>4 == 6:
+		if len(packet) < 40+4 {
+			return false
+		}
+		// No extension header walk, as in parseIPv6
+		proto, portOff = packet[6], 42
+	default:
+		return false
+	}
+	if proto != 6 && proto != 17 {
+		return false
+	}
+	port := binary.BigEndian.Uint16(packet[portOff : portOff+2])
+	return port == 53 || port == dotPort
+}
+
 func parseIPPacket(packet []byte) (*parsedPacket, error) {
 	if len(packet) < 20 {
 		return nil, fmt.Errorf("packet too short")
@@ -103,7 +135,8 @@ func parseIPv6(packet []byte) (*parsedPacket, error) {
 		SrcPort:   srcPort,
 		DstPort:   dstPort,
 	}
-	if next == 17 {
+	// A UDP header cut short has no length to read: no payload, as in parseIPv4
+	if next == 17 && len(packet) >= 40+udpHeaderLen {
 		udpLen := int(binary.BigEndian.Uint16(packet[44:46]))
 		if udpLen >= 8 && 40+udpLen <= len(packet) {
 			p.TotalLen = 40 + udpLen

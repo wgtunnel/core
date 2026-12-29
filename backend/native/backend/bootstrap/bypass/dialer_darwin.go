@@ -10,11 +10,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// BypassSocket marks the socket with mark.DarwinBootstrapTOS via IP_TOS/IPV6_TCLASS
+// BypassSocket marks the socket with mark.DarwinBootstrapTOS via IP_TOS/IPV6_TCLASS, and binds an
+// IPv6 socket in mark.DarwinBootstrapPorts6, which pf passes as it can't see the tos there.
 func BypassSocket(fd uintptr) error {
 	_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_TOS, mark.DarwinBootstrapTOS)
 	_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_TCLASS, mark.DarwinBootstrapTOS)
-	return nil
+	// No reuse: bootstrap traffic is light, so TIME_WAIT can't fill the range, and every
+	// caller would need to retry a clash with a live connection
+	return BindPortRange6(fd, mark.DarwinBootstrapPorts6, false)
 }
 
 func bindToDevice(fd uintptr, ifIndex uint32) error {
@@ -51,10 +54,15 @@ func NetworkDialer(ifIndex uint32) *net.Dialer {
 	})
 }
 
+// BindPhysical sends the socket out the default physical interface, around the tunnel's routes.
+func BindPhysical(fd uintptr) error { return bindToDevice(fd, defaultPhysicalIfIndex()) }
+
+// BindInterface sends the socket out interface ifIndex.
+func BindInterface(fd uintptr, ifIndex uint32) error { return bindToDevice(fd, ifIndex) }
+
+// defaultPhysicalIfIndex is the physical underlay as the network monitor tracks it: found again
+// on each route change, not on each dial, which runs for every bypassed connection.
 func defaultPhysicalIfIndex() uint32 {
-	d := network.LookupPhysicalDefault4()
-	if d.IfIndex != 0 {
-		return d.IfIndex
-	}
-	return network.LookupPhysicalDefault6().IfIndex
+	_ = network.StartMonitor()
+	return network.GetMonitor().Current().IfIndex
 }

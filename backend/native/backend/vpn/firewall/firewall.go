@@ -1,6 +1,9 @@
 package firewall
 
-import "net/netip"
+import (
+	"net/netip"
+	"sync"
+)
 
 // Firewall is responsible for managing the system's firewall rules, especially the kill switch. It operates independently of the router.
 type Firewall interface {
@@ -44,9 +47,9 @@ type Firewall interface {
 	// reboot. Elsewhere it does nothing, and an early boot step puts the rules back.
 	SetAcrossReboot(enabled bool) error
 
-	// AllowLocalNetworks sets the local network prefixes allowed outside the tunnel. They are kept
-	// as a setting and applied whenever the firewall blocks, for the kill switch or a full tunnel,
-	// so they can be set while it is off. Independent of tunnel/router bypasses.
+	// AllowLocalNetworks sets the local network prefixes the kill switch lets through. They are
+	// kept as a setting, so they can be set while it is off. With a tunnel up they pass only where
+	// its config keeps them outside the tunnel, see Outside.
 	AllowLocalNetworks([]netip.Prefix) error
 
 	// RemoveLocalNetworks clears the setting and removes its rules
@@ -55,8 +58,42 @@ type Firewall interface {
 	// IsAllowLocalNetworksEnabled reports whether local networks are set
 	IsAllowLocalNetworksEnabled() bool
 
-	// SetTunnelExceptions sets the ranges the active tunnel's config keeps out of the tunnel
-	// (DisallowedIPs). Like local networks they are allowed whenever the firewall blocks, but they
-	// belong to the tunnel and are cleared with it. Empty removes them.
-	SetTunnelExceptions([]netip.Prefix) error
+	// LocalNetworks returns a copy of the local network prefixes set by AllowLocalNetworks
+	LocalNetworks() []netip.Prefix
+
+	// KillSwitchNetworks returns the destinations the kill switch lets out of the physical NIC:
+	// the local networks set by AllowLocalNetworks, where the active tunnel's config keeps them
+	// outside the tunnel. Per-app split tunneling holds bypassed apps to these, so the engine and
+	// the firewall agree.
+	KillSwitchNetworks() []netip.Prefix
+
+	// SetTunnelScope sets what the active tunnel's config routes. A blocking firewall lets out
+	// only what Outside allows for it: never a range the config tunnels, and with the kill switch
+	// on only the local networks the user allowed. It belongs to the tunnel and is cleared with
+	// it. The zero Scope removes it.
+	SetTunnelScope(Scope) error
+}
+
+var (
+	changeMu  sync.Mutex
+	onChanges []func()
+)
+
+// OnChange registers fn to run after the kill switch, or the local networks it lets through,
+// change: per-app split tunneling decides its flows again at once.
+func OnChange(fn func()) {
+	changeMu.Lock()
+	onChanges = append(onChanges, fn)
+	changeMu.Unlock()
+}
+
+// NotifyChange runs the OnChange functions. The OS firewalls call it after such a change, outside
+// their own locks, so the functions may ask them about their state.
+func NotifyChange() {
+	changeMu.Lock()
+	fns := append([]func(){}, onChanges...)
+	changeMu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
 }

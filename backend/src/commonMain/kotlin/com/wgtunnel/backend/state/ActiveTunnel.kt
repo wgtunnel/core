@@ -27,6 +27,11 @@ data class ActiveTunnel(
     val outerConfig: Config? = null,
     /** A single-hop VPN tunnel without an MTU, whose MTU follows the network's. */
     val followsNetworkMtu: Boolean = false,
+    /**
+     * Applying this tunnel's app rules failed, so the host still enforces older ones. Cleared once
+     * a later sync applies them.
+     */
+    val appSplitFailed: Boolean = false,
 ) {
     fun getRuntimeTunnelDnsConfig(): TunnelDnsConfig? {
         return lastBootstrapResolution?.resolvedTunnelDnsConfig ?: tunnelDnsConfig

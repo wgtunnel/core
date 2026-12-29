@@ -198,6 +198,38 @@ class BackupArchiveTest {
         assertTrue(!BackupArchive.isEncrypted(byteArrayOf(1, 2), "junk.zip"))
     }
 
+    @Test
+    fun `the operating system round trips and is authenticated`() {
+        val windows = manifest.copy(os = BackupArchive.OS_WINDOWS)
+        val plain = assertIs<DecodedBackup.Ok>(read(backup(null, windows), null))
+        assertEquals(BackupArchive.OS_WINDOWS, plain.manifest?.os)
+        val files = entries(backup(password, windows)).toMutableMap()
+        assertEquals(
+            BackupArchive.OS_WINDOWS,
+            assertIs<DecodedBackup.Ok>(read(zipOf(files), password)).manifest?.os,
+        )
+        // Changing it to dodge the app rule reset breaks the encrypted backup
+        files["manifest.json"] =
+            files
+                .getValue("manifest.json")
+                .decodeToString()
+                .replace("\"windows\"", "\"linux\"")
+                .encodeToByteArray()
+        assertEquals(DecodedBackup.WrongPassword, read(zipOf(files), password))
+    }
+
+    @Test
+    fun `manifest can be read before a password is given`() {
+        val bytes = backup(password, manifest.copy(os = BackupArchive.OS_MACOS))
+        val peeked = BackupArchive.peekManifest(bytes, "backup.zip")
+        assertEquals(BackupArchive.OS_MACOS, peeked?.os)
+        assertEquals(true, peeked?.encrypted)
+        assertEquals(null, BackupArchive.peekManifest(backup(null), "backup.zip")?.os)
+        assertEquals(null, BackupArchive.peekManifest(bytes, "backup.sqlite3"))
+        assertEquals(null, BackupArchive.peekManifest(byteArrayOf(1, 2), "junk.zip"))
+        assertEquals(null, BackupArchive.peekManifest(fixture("legacy.sqlite3.aes"), "x.aes"))
+    }
+
     // Fixtures were written the way Android did before format 2, so these guard old backups
 
     @Test

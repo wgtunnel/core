@@ -42,6 +42,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -61,6 +62,9 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val shutdownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Guards hevBridgeJob and every native HEV start and stop, so a cancelled bridge job can't
+    // start or stop HEV after a newer one took over
+    private val hevLock = Any()
     private var hevBridgeJob: Job? = null
     @Volatile private var hevBridgeFd: ParcelFileDescriptor? = null
     @Volatile private var hevBridgeTarget: HevBridgeTarget? = null
@@ -200,7 +204,22 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
                             )
                         val hevConfigFile =
                             TProxyService.createHevTunnelConfig(config, this@VpnService.cacheDir)
-                        TProxyService.TProxyStartService(hevConfigFile.absolutePath, vpnFd.fd)
+                        // Callers hold hevLock until they store the job, so this sees it
+                        val started =
+                            synchronized(hevLock) {
+                                // Stopped (no target) or replaced since: not started
+                                if (
+                                    hevBridgeJob !== coroutineContext.job || hevBridgeTarget == null
+                                ) {
+                                    log.d { "HEV bridge superseded before start, not starting" }
+                                    return@launch
+                                }
+                                TProxyService.TProxyStartService(
+                                    hevConfigFile.absolutePath,
+                                    vpnFd.fd,
+                                )
+                            }
+                        if (!started) throw IOException("HEV refused to start")
 
                         log.d { "HEV bridge started successfully, exiting coroutine" }
                         return@launch // safe to exit as hev handles own threading internally
@@ -222,20 +241,10 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
             }
         }
 
-        // stop HEV when the job is canceled from stopHevSocks5Bridge or onDestroy
-        job.invokeOnCompletion { cause ->
-            if (cause != null) { // canceled or failed
-                log.d { "HEV bridge job stopped, shutting down native HEV" }
-                // Catches Throwable, not just Exception as a damaged/stale split install can
-                // throw UnsatisfiedLinkError on first touch of TProxyService, and
-                // that must never crash teardown.
-                try {
-                    TProxyService.TProxyStopService()
-                } catch (e: Throwable) {
-                    log.w(e) { "TProxyStopService failed, may already be stopped" }
-                }
-            }
-            hevBridgeJob = null
+        // Stopping HEV is left to stopHevNative, which also cancels the job. A late completion of
+        // an old job must not stop or forget the bridge that replaced it.
+        job.invokeOnCompletion {
+            synchronized(hevLock) { if (hevBridgeJob === job) hevBridgeJob = null }
         }
 
         return job
@@ -653,18 +662,26 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
     }
 
     override fun startHevSocks5Bridge(port: Int, password: String) {
-        hevBridgeTarget = HevBridgeTarget(port, password)
-        if (hevBridgeJob != null) return
-        hevBridgeJob = startHevBridge(port, password)
+        synchronized(hevLock) {
+            hevBridgeTarget = HevBridgeTarget(port, password)
+            if (hevBridgeJob != null) return
+            hevBridgeJob = startHevBridge(port, password)
+        }
     }
 
     override fun stopHevSocks5Bridge() {
-        stopHevNative()
-        hevBridgeTarget = null
+        synchronized(hevLock) {
+            stopHevNativeLocked()
+            hevBridgeTarget = null
+        }
     }
 
     // Stop HEV without dropping the live SOCKS target so a KS TUN replace can reattach.
     private fun stopHevNative() {
+        synchronized(hevLock) { stopHevNativeLocked() }
+    }
+
+    private fun stopHevNativeLocked() {
         hevBridgeJob?.cancel()
         hevBridgeJob = null
 
@@ -685,13 +702,18 @@ internal class VpnService : android.net.VpnService(), SocketProtector, VpnRuntim
     }
 
     private fun rebindHevSocks5Bridge() {
-        (val port, val password) = hevBridgeTarget ?: return
-        if (hevBridgeFd == null) {
-            log.w { "Cannot rebind HEV: kill switch fd is missing" }
-            return
+        // Under the lock throughout: a stop between reading the target and storing the job would
+        // otherwise leave a bridge started that nothing stops
+        synchronized(hevLock) {
+            (val port, val password) = hevBridgeTarget ?: return
+            if (hevBridgeFd == null) {
+                log.w { "Cannot rebind HEV: kill switch fd is missing" }
+                return
+            }
+            log.d { "Rebinding HEV bridge to new kill switch fd on SOCKS port $port" }
+            hevBridgeJob?.cancel()
+            hevBridgeJob = startHevBridge(port, password)
         }
-        log.d { "Rebinding HEV bridge to new kill switch fd on SOCKS port $port" }
-        hevBridgeJob = startHevBridge(port, password)
     }
 
     override fun bypass(fd: Int): Int {

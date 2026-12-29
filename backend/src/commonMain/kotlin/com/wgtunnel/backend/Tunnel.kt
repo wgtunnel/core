@@ -1,5 +1,7 @@
 package com.wgtunnel.backend
 
+import com.wgtunnel.backend.model.split.AppSplit
+
 interface Tunnel {
     val id: Int
     val name: String
@@ -11,6 +13,10 @@ interface Tunnel {
      */
     val strictSplitTunnel: Boolean
         get() = false
+
+    /** Desktop per-app split tunneling rules. Android splits apps from the config instead. */
+    val appSplit: AppSplit?
+        get() = null
 
     val ipStrategy: IpStrategy
 

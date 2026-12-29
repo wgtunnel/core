@@ -45,6 +45,7 @@ import com.wgtunnel.parser.MultihopApps
 import com.wgtunnel.parser.MultihopMtu
 import com.wgtunnel.parser.PeerSection
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -93,6 +94,7 @@ class TunnelBackend(
     private val shellExecutor by lazy { ShellExecutor() }
     private val powerManager: PowerManager = PowerManager(applicationProvider)
     private val systemDnsResolver = SystemDnsResolver(networkMonitor)
+    private val appSplit = AppSplitController()
 
     private val _status = MutableStateFlow(BackendStatus())
     override val status: StateFlow<BackendStatus> = _status.asStateFlow()
@@ -107,6 +109,11 @@ class TunnelBackend(
     private val byTunnelId = ConcurrentHashMap<Int, Int>()
     private val pendingResolutionJobs = ConcurrentHashMap<Int, Job>()
     private val enginePaths = ConcurrentHashMap<Int, EnginePath>()
+
+    // The order tunnels were started in, kept across their engine restarts (recovery, path
+    // moves), which reset uptime: the newest tunnel's app rules are enforced, see syncAppSplit
+    private val startOrder = ConcurrentHashMap<Int, Long>()
+    private val startCount = AtomicLong()
 
     private data class StartRequest(
         val tunnel: Tunnel,
@@ -355,6 +362,8 @@ class TunnelBackend(
                         uptime = System.currentTimeMillis(),
                     )
                 }
+                startOrder.computeIfAbsent(tunnelId) { startCount.incrementAndGet() }
+                syncAppSplit()
                 result
             } catch (t: Throwable) {
                 byHandle.remove(handle)
@@ -689,8 +698,24 @@ class TunnelBackend(
 
     override suspend fun updateTunnel(tunnel: Tunnel): Result<Unit> = tunnelMutex.withLock {
         runSuspendCatching {
-            if (_status.value.activeTunnels[tunnel.id] == null) return@runSuspendCatching
+            val previous =
+                _status.value.activeTunnels[tunnel.id]?.tunnel ?: return@runSuspendCatching
             updateActiveTunnel(tunnel.id) { it.copy(tunnel = tunnel) }
+            // Only this tunnel's own new rules failing undoes them. Another tunnel's failure, or
+            // an earlier one of this tunnel's retried here, is marked on that tunnel, which gets
+            // its rules sent again; the rest of the update stands either way.
+            if (
+                !syncAppSplit() &&
+                    tunnel.appSplit != previous.appSplit &&
+                    _status.value.activeTunnels[tunnel.id]?.appSplitFailed == true
+            ) {
+                // The old rules are still enforced: say so, so the caller sees them differ and
+                // tries again, rather than taking rules that never applied as in force. The whole
+                // tunnel goes back, as a Tunnel can't be copied: callers change only its rules.
+                updateActiveTunnel(tunnel.id) { it.copy(tunnel = previous) }
+                syncAppSplit()
+                error("Failed to apply app split rules")
+            }
         }
     }
 
@@ -878,11 +903,13 @@ class TunnelBackend(
         }
 
         removeActiveTunnel(tunnelId)
+        startOrder.remove(tunnelId)
         startRequests.remove(tunnelId)
 
         // The kill switch is independent and is not started or stopped here
         enginePaths[tunnelId]?.let { releasePathServices(tunnelId, it) }
         enginePaths.remove(tunnelId)
+        syncAppSplit()
     }
 
     private suspend fun runScripts(commands: List<String>, tunnelId: Int) {
@@ -960,6 +987,8 @@ class TunnelBackend(
                 it.copy(killSwitch = KillSwitchState(config))
             }
             moveEnginePaths()
+            syncAppSplit()
+            Unit
         }
     }
 
@@ -972,7 +1001,36 @@ class TunnelBackend(
             // Proxy tunnels once the kill switch's interface is gone, or their first handshake
             // goes into it
             moveEnginePaths()
+            syncAppSplit()
+            Unit
         }
+    }
+
+    // Only VPN-path tunnels carry app rules: a proxy tunnel only sees what its clients send it
+    private fun syncAppSplit(): Boolean {
+        val vpnTunnels =
+            _status.value.activeTunnels.mapNotNull { [id, active] ->
+                if (enginePaths[id] != EnginePath.Vpn || active.uptime == null) {
+                    return@mapNotNull null
+                }
+                val order = startOrder[id] ?: return@mapNotNull null
+                Triple(id, order, active.tunnel?.appSplit)
+            }
+        val ok =
+            appSplit.sync(
+                vpnTunnels.map { it.second to it.third },
+                killSwitchEnabled = _status.value.killSwitch.enabled,
+            )
+        // Mark the tunnel whose rules the host should enforce, so a failure shows in its status
+        // and the caller can push the rules again, rather than taking them as in force
+        val target = vpnTunnels.maxByOrNull { it.second }?.first
+        _status.value.activeTunnels.forEach { [id, active] ->
+            val failed = id == target && !ok
+            if (active.appSplitFailed != failed) {
+                updateActiveTunnel(id) { it.copy(appSplitFailed = failed) }
+            }
+        }
+        return ok
     }
 
     // Android runs a tunnel differently behind the kill switch, so a change restarts its device

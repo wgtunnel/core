@@ -4,6 +4,8 @@ package vpn
 
 import "C"
 import (
+	"net/netip"
+
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	"github.com/wgtunnel/backend/log"
 	"golang.org/x/sys/unix"
@@ -40,3 +42,6 @@ func startVpn(
 func OnTunnelStopped(id int32) {
 	//no-op, desktop
 }
+
+// wrapAppSplit leaves the TUN as it is: Android splits apps with VpnService's own routing.
+func wrapAppSplit(dev tun.Device, _ []netip.Addr) tun.Device { return dev }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 	wireproxyawg "github.com/artem-russkikh/wireproxy-awg"
+	"github.com/wgtunnel/backend/appsplit"
 	"github.com/wgtunnel/backend/log"
 	tunwrapdns "github.com/wgtunnel/backend/tunwrap/dns"
 	"github.com/wgtunnel/backend/util"
@@ -22,6 +23,11 @@ import (
 	"github.com/wgtunnel/backend/vpn/router"
 	"github.com/wgtunnel/backend/vpn/router/osrouter"
 )
+
+// wrapAppSplit puts the tunnel behind the per-app split tunneling engine.
+func wrapAppSplit(dev tun.Device, dns []netip.Addr) tun.Device {
+	return appsplit.Wrap(dev, dns)
+}
 
 type pendingInterface struct {
 	iface  string

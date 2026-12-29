@@ -157,6 +157,9 @@ func (f *WrapperTUN) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 }
 
 func (f *WrapperTUN) handleDNSIfNeeded(packet []byte) bool {
+	if !dnsCandidate(packet) {
+		return false
+	}
 	p, err := parseIPPacket(packet)
 	if err != nil {
 		return false

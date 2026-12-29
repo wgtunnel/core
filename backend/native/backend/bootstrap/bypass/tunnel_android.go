@@ -20,7 +20,7 @@ const tunnelOnlyDNS = true
 func bindTunnelSocket(fd uintptr) error {
 	handle := CurrentVpnNetworkHandle()
 	if handle == 0 {
-		// Do not fall back to the underlay so FakeDNS doesn't leak. 
+		// Do not fall back to the underlay so FakeDNS doesn't leak.
 		// Caller SERVFAILs instead.
 		log.Debug("TunnelDialer", "vpn network handle not ready; black-holing DNS")
 		return fmt.Errorf("vpn network handle not ready")

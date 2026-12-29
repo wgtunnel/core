@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -424,7 +425,7 @@ func bestPhysicalUnderlay(ctx context.Context, prev NetworkInfo) (NetworkInfo, e
 
 	cache := &wifiCache{}
 	try := func(a *winipcfg.IPAdapterAddresses) (NetworkInfo, bool) {
-		if isTunnelAdapter(a) || !adapterViable(a, windows.AF_INET) {
+		if isTunnelAdapter(a) || !adapterViable(a, windows.AF_INET) || !hardwareAdapter(a) {
 			return NetworkInfo{}, false
 		}
 		var wifi wifiDetails
@@ -515,12 +516,59 @@ func classifyIfType(t winipcfg.IfType) NetworkType {
 	}
 }
 
+// hardwareAdapter is false for virtual adapters, such as the Hyper-V vEthernet adapter WSL2 and
+// Docker add, which report as Ethernet and stay up with an address while Wi-Fi is still
+// associating after a resume. The underlay is never one of them, like on Linux, where a bridge
+// is never picked.
+func hardwareAdapter(a *winipcfg.IPAdapterAddresses) bool {
+	row, err := a.LUID.Interface()
+	if err != nil {
+		return false
+	}
+	return row.InterfaceAndOperStatusFlags&winipcfg.IAOSFHardwareInterface != 0
+}
+
 func isTunnelAdapter(a *winipcfg.IPAdapterAddresses) bool {
-	name := strings.ToLower(a.FriendlyName() + " " + a.AdapterName())
+	return isTunnelInterface(a.FriendlyName(), a.AdapterName(), a.IfType)
+}
+
+func isTunnelInterface(name, other string, t winipcfg.IfType) bool {
+	n := strings.ToLower(name + " " + other)
 	prefix := strings.ToLower(constants.TunPrefix)
-	return strings.Contains(name, prefix) ||
-		strings.Contains(name, "wgtun") ||
-		strings.Contains(name, "wintun") ||
-		strings.Contains(name, "wireguard") ||
-		a.IfType == winipcfg.IfTypeTunnel
+	return strings.Contains(n, prefix) ||
+		strings.Contains(n, "wgtun") ||
+		strings.Contains(n, "wintun") ||
+		strings.Contains(n, "wireguard") ||
+		t == winipcfg.IfTypeTunnel
+}
+
+// RouteInterface is the adapter Windows routes dst out of, so a connection kept out of the
+// tunnel still reaches a network behind another adapter (a second NIC, the WSL or Hyper-V switch).
+// 0 when that's a tunnel adapter or there's no route: the caller uses the default one then.
+func RouteInterface(dst netip.Addr) uint32 {
+	var sa windows.Sockaddr
+	if dst.Is4() || dst.Is4In6() {
+		sa = &windows.SockaddrInet4{Addr: dst.Unmap().As4()}
+	} else {
+		a := &windows.SockaddrInet6{Addr: dst.As16()}
+		if z := dst.Zone(); z != "" {
+			if i, err := strconv.ParseUint(z, 10, 32); err == nil {
+				a.ZoneId = uint32(i)
+			}
+		}
+		sa = a
+	}
+	var idx uint32
+	if err := windows.GetBestInterfaceEx(sa, &idx); err != nil || idx == 0 {
+		return 0
+	}
+	luid, err := winipcfg.LUIDFromIndex(idx)
+	if err != nil {
+		return 0
+	}
+	row, err := luid.Interface()
+	if err != nil || isTunnelInterface(row.Alias(), row.Description(), row.Type) {
+		return 0
+	}
+	return idx
 }

@@ -38,15 +38,21 @@ const (
 	rulePrioBootstrap = 50
 	tunnelTableID     = 52
 	rulePrioMark      = 100
-	rulePrioExclude   = 150
-	rulePrioPrefix    = 170
-	rulePrioSuppress  = 180
-	rulePrioDefault   = 200
+	// The split tunneling engine's bypass sockets use the main table
+	rulePrioAppBypass = 101
+	// and stop here when it has no route, instead of falling through to the tunnel's rules: with no
+	// native IPv6, a bypassed app's IPv6 would otherwise be tunneled. The engine resets the app's
+	// connection and it falls back to IPv4.
+	rulePrioAppNoRoute = 102
+	rulePrioExclude    = 150
+	rulePrioPrefix     = 170
+	rulePrioSuppress   = 180
+	rulePrioDefault    = 200
 )
 
 type linuxRouter struct {
-	// exceptions is the tunnel's DisallowedIPs the firewall was last given
-	exceptions  []netip.Prefix
+	// scope is what the tunnel routes, as the firewall was last given it
+	scope       firewall.Scope
 	iface       string
 	fw          *osfirewall.LinuxFirewall
 	prevConfig  *router.Config
@@ -151,7 +157,7 @@ func (r *linuxRouter) Close() error {
 		_ = r.fw.RemoveTunnelBypasses(r.iface)
 		_ = r.fw.SetTunnelRequirement(false, false)
 	}
-	syncExceptions(r.fw, &r.exceptions, nil)
+	syncScope(r.fw, &r.scope, nil)
 	log.Debug(tag, "Router closed")
 	return nil
 }
@@ -271,7 +277,7 @@ func (r *linuxRouter) updatePrevState(newC *router.Config) {
 }
 
 func (r *linuxRouter) syncFirewallState(newC *router.Config) error {
-	syncExceptions(r.fw, &r.exceptions, newC)
+	syncScope(r.fw, &r.scope, newC)
 	// A full tunnel blocks a family the tun cannot carry
 	requiresKSv4 := familyIsolated(newC, true)
 	requiresKSv6 := familyIsolated(newC, false)
@@ -374,6 +380,9 @@ func (r *linuxRouter) syncRoutingAndRules(link netlink.Link, newC *router.Config
 			}
 			// add bootstrap mark rule for DNS bootstrap
 			if err := r.addBootstrapPolicyRules(fam); err != nil {
+				return err
+			}
+			if err := r.syncAppSplitRules(fam); err != nil {
 				return err
 			}
 		}
@@ -638,15 +647,14 @@ func isSuppressRule(rule netlink.Rule) bool {
 	return rule.Priority == rulePrioSuppress && rule.Table == unix.RT_TABLE_MAIN && rule.SuppressPrefixlen == 0
 }
 
-// syncPrefixRules gives each split tunnel prefix the longest-match routing wg-quick
-// gets from the main table. The suppress rule alone lets any main route win, so a LAN
-// on the same subnet as an AllowedIPs entry took that traffic off the tunnel. Per
-// prefix, main still wins with a more specific route (a Docker bridge inside a wide
-// AllowedIPs, say) and a tie or anything broader goes to the tunnel.
+// syncPrefixRules sends each split tunnel prefix to the tunnel table ahead of the suppress
+// rule, so the config wins over any main route for it: a tie, and a more specific route too,
+// like a LAN that DHCP places inside a wide AllowedIPs entry. Letting a local route win would
+// let the network pull tunneled traffic out (TunnelCrack's LocalNet). DisallowedIPs are already
+// out of the routes, so what the config keeps local stays local.
 //
-// The rules share one priority, where the kernel keeps them in insertion order. Each
-// prefix's pair sits together, narrowest prefix first, so a nested entry is settled
-// before the wider one's main lookup can match it. Any change rebuilds the list.
+// The rules share one priority, where the kernel keeps them in insertion order, narrowest
+// prefix first. Any change rebuilds the list.
 func (r *linuxRouter) syncPrefixRules(fam int, routes []netip.Prefix) error {
 	var want []*netlink.Rule
 	seen := map[netip.Prefix]bool{}
@@ -688,19 +696,12 @@ func (r *linuxRouter) syncPrefixRules(fam int, routes []netip.Prefix) error {
 }
 
 func prefixRules(fam int, p netip.Prefix) []*netlink.Rule {
-	main := netlink.NewRule()
-	main.Family = fam
-	main.Priority = rulePrioPrefix
-	main.Dst = prefixToIPNet(p)
-	main.Table = unix.RT_TABLE_MAIN
-	main.SuppressPrefixlen = p.Bits()
-
 	tunnel := netlink.NewRule()
 	tunnel.Family = fam
 	tunnel.Priority = rulePrioPrefix
 	tunnel.Dst = prefixToIPNet(p)
 	tunnel.Table = tunnelTableID
-	return []*netlink.Rule{main, tunnel}
+	return []*netlink.Rule{tunnel}
 }
 
 func samePrefixRules(have []netlink.Rule, want []*netlink.Rule) bool {
@@ -737,6 +738,10 @@ func (r *linuxRouter) deletePolicyRules(fam int) {
 
 func isTrackedTunnelPolicyRule(rule netlink.Rule) bool {
 	switch rule.Priority {
+	case rulePrioAppBypass:
+		return rule.Mark == mark.LinuxAppBypassMarkNum && rule.Table == unix.RT_TABLE_MAIN
+	case rulePrioAppNoRoute:
+		return rule.Mark == mark.LinuxAppBypassMarkNum && rule.Type == unix.RTN_UNREACHABLE
 	case rulePrioMark:
 		return rule.Mark == mark.LinuxBypassMarkNum && rule.Table == unix.RT_TABLE_MAIN
 	case rulePrioSuppress:
@@ -777,4 +782,40 @@ func linkIPv6Disabled(iface string) bool {
 		return true
 	}
 	return strings.TrimSpace(string(b)) == "1"
+}
+
+// syncAppSplitRules routes the split tunneling engine's bypass sockets around the tunnel.
+// Harmless without app rules, since nothing carries the mark then.
+func (r *linuxRouter) syncAppSplitRules(fam int) error {
+	appMask := uint32(mark.LinuxFwmarkMaskNum)
+	bypass := netlink.NewRule()
+	bypass.Family = fam
+	bypass.Priority = rulePrioAppBypass
+	bypass.Mark = mark.LinuxAppBypassMarkNum
+	bypass.Mask = &appMask
+	bypass.Table = unix.RT_TABLE_MAIN
+	if err := r.addRuleIdempotent(bypass); err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(r.policyRules[fam], func(x *netlink.Rule) bool {
+		return x.Priority == rulePrioAppBypass
+	}) {
+		r.policyRules[fam] = append(r.policyRules[fam], bypass)
+	}
+
+	noRoute := netlink.NewRule()
+	noRoute.Family = fam
+	noRoute.Priority = rulePrioAppNoRoute
+	noRoute.Mark = mark.LinuxAppBypassMarkNum
+	noRoute.Mask = &appMask
+	noRoute.Type = unix.RTN_UNREACHABLE
+	if err := r.addRuleIdempotent(noRoute); err != nil {
+		return fmt.Errorf("add app no-route rule fam %d: %w", fam, err)
+	}
+	if !slices.ContainsFunc(r.policyRules[fam], func(x *netlink.Rule) bool {
+		return x.Priority == rulePrioAppNoRoute
+	}) {
+		r.policyRules[fam] = append(r.policyRules[fam], noRoute)
+	}
+	return nil
 }

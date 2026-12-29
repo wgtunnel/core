@@ -59,6 +59,14 @@ func Dialer(useBypass bool, ifIndex uint32) *net.Dialer {
 	})
 }
 
+// PhysicalIfIndex is the adapter with the default route for family, 0 when there's none.
+func PhysicalIfIndex(family uint16) uint32 { return physicalIfIndex(winipcfg.AddressFamily(family)) }
+
+// BindFamilies is bindFamilies, for other packages' sockets.
+func BindFamilies(fd uintptr, v4Index, v6Index uint32) error {
+	return bindFamilies(fd, v4Index, v6Index)
+}
+
 func physicalIfIndex(family winipcfg.AddressFamily) uint32 {
 	route, ok, err := network.PhysicalDefaultRoute(family)
 	if err != nil || !ok {

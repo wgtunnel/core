@@ -60,10 +60,19 @@ type WindowsFirewall struct {
 	tunRules       []*wf.Rule
 	localAddrRules []*wf.Rule
 	localNets      []netip.Prefix // allowed local networks, applied whenever blocking
-	tunnelExcepts  []netip.Prefix // the active tunnel's DisallowedIPs, applied with localNets
+	scope          firewall.Scope // what the active tunnel routes, see firewall.Outside
+	// ksNets is KillSwitchNetworks, kept current under mu and read without it: the split
+	// engines ask on every decision, and mu can be held through a slow WMI call (syncGuests)
+	ksNets      atomic.Pointer[[]netip.Prefix]
+	appliedPass []netip.Prefix // what the permit rules in place let through
 
 	// rules an earlier process left in our sublayer, until taken over or removed
 	leftover []wf.RuleID
+	// Hyper-V guest rules, see guests_windows.go, and whether an earlier process left some
+	guests        guestFilter
+	guestLeftover bool
+	// A guest change that failed is tried again after guestRetry, as nothing else may call
+	guestRetrying bool
 	// every rule this process added and hasn't deleted, so their persistence can change
 	added map[wf.RuleID]*wf.Rule
 }
@@ -107,7 +116,10 @@ func nameGUID(name string) windows.GUID {
 }
 
 func (f *WindowsFirewall) SetPersist(enabled bool) {
-	f.persistKillSwitch.Store(enabled)
+	// The split engines follow the flag through change notices alone
+	if f.persistKillSwitch.Swap(enabled) != enabled {
+		firewall.NotifyChange()
+	}
 }
 
 func (f *WindowsFirewall) IsPersistent() bool {
@@ -162,6 +174,7 @@ func New() (firewall.Firewall, error) {
 	for _, r := range rules {
 		f.leftover = append(f.leftover, r.ID)
 	}
+	f.guestLeftover = hasGuestLeftover()
 
 	// try to cache the app id once to prevent https://github.com/tailscale/wf/issues/25
 	if err := f.cacheAppID(); err != nil {
@@ -171,38 +184,65 @@ func New() (firewall.Firewall, error) {
 	return f, nil
 }
 
-func (f *WindowsFirewall) AllowLocalNetworks(addrs []netip.Prefix) error {
+func (f *WindowsFirewall) doAllowLocalNetworks(addrs []netip.Prefix) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.localNets = append([]netip.Prefix(nil), addrs...)
+	f.refreshKillSwitchNetworks()
 	f.removeLocalAddrRules()
 	if !f.IsEnabled() {
 		// Applied by reconcile once blocking starts
 		return nil
 	}
-	return f.applyLocalNets()
+	err := f.applyLocalNets()
+	f.syncGuests()
+	return err
 }
 
-func (f *WindowsFirewall) SetTunnelExceptions(prefixes []netip.Prefix) error {
+func (f *WindowsFirewall) SetTunnelScope(s firewall.Scope) error {
+	err := f.setTunnelScope(s)
+	// The kill switch's pass set follows the scope: the engines re-decide against it now.
+	// Outside the lock, as they read the firewall.
+	firewall.NotifyChange()
+	return err
+}
+
+func (f *WindowsFirewall) setTunnelScope(s firewall.Scope) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.tunnelExcepts = append([]netip.Prefix(nil), prefixes...)
+	f.scope = s
+	f.refreshKillSwitchNetworks()
 	f.removeLocalAddrRules()
 	if !f.IsEnabled() {
 		return nil
 	}
-	return f.applyLocalNets()
+	err := f.applyLocalNets()
+	f.syncGuests()
+	return err
 }
 
 func (f *WindowsFirewall) allowedNets() []netip.Prefix {
-	return append(append([]netip.Prefix(nil), f.localNets...), f.tunnelExcepts...)
+	ks := f.persistKillSwitch.Load()
+	var out []netip.Prefix
+	if req := f.tunnelReqV4.Load(); req || ks {
+		out = append(out, firewall.Outside(true, f.scope, f.localNets, ks, req)...)
+	}
+	if req := f.tunnelReqV6.Load(); req || ks {
+		out = append(out, firewall.Outside(false, f.scope, f.localNets, ks, req)...)
+	}
+	return out
 }
 
 // applyLocalNets adds the permit rules for localNets and the tunnel's exceptions. Caller holds
 // f.mu.
 func (f *WindowsFirewall) applyLocalNets() error {
 	allowed := f.allowedNets()
-	if len(allowed) == 0 || f.localAddrRules != nil {
+	if f.localAddrRules != nil && slices.Equal(allowed, f.appliedPass) {
+		return nil
+	}
+	f.removeLocalAddrRules()
+	if len(allowed) == 0 {
+		f.appliedPass = allowed
 		return nil
 	}
 	if err := f.ensureSession(); err != nil {
@@ -215,6 +255,8 @@ func (f *WindowsFirewall) applyLocalNets() error {
 	for _, rules := range addedByPrefix {
 		f.localAddrRules = append(f.localAddrRules, rules...)
 	}
+	// Recorded once the rules are in
+	f.appliedPass = allowed
 	log.Debug(tag, "Bypassed local addrs in firewall")
 	return nil
 }
@@ -224,17 +266,43 @@ func (f *WindowsFirewall) removeLocalAddrRules() {
 		log.Error(tag, "Failed to remove old local addr rules: %v", err)
 	}
 	f.localAddrRules = nil
+	f.appliedPass = nil
 }
 
-func (f *WindowsFirewall) RemoveLocalNetworks() error {
+func (f *WindowsFirewall) doRemoveLocalNetworks() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.localNets = nil
+	f.refreshKillSwitchNetworks()
 	f.removeLocalAddrRules()
 	if !f.IsEnabled() {
 		return nil
 	}
-	return f.applyLocalNets()
+	err := f.applyLocalNets()
+	f.syncGuests()
+	return err
+}
+
+func (f *WindowsFirewall) KillSwitchNetworks() []netip.Prefix {
+	if p := f.ksNets.Load(); p != nil {
+		return slices.Clone(*p)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return firewall.KillSwitchOutside(f.scope, f.localNets, f.tunnelReqV4.Load(), f.tunnelReqV6.Load())
+}
+
+// refreshKillSwitchNetworks recomputes KillSwitchNetworks after one of its inputs changed.
+// Caller holds mu.
+func (f *WindowsFirewall) refreshKillSwitchNetworks() {
+	v := firewall.KillSwitchOutside(f.scope, f.localNets, f.tunnelReqV4.Load(), f.tunnelReqV6.Load())
+	f.ksNets.Store(&v)
+}
+
+func (f *WindowsFirewall) LocalNetworks() []netip.Prefix {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.localNets)
 }
 
 func (f *WindowsFirewall) IsAllowLocalNetworksEnabled() bool {
@@ -275,6 +343,7 @@ func (f *WindowsFirewall) reconcile() error {
 			f.blockRulesV6 = nil
 			f.blockedV6.Store(false)
 		}
+		f.releaseGuests()
 		return nil
 	}
 
@@ -339,6 +408,7 @@ func (f *WindowsFirewall) reconcile() error {
 	if err := f.applyLocalNets(); err != nil {
 		return fmt.Errorf("allow local networks: %w", err)
 	}
+	f.syncGuests()
 
 	// This process's rules are in place now, so the earlier ones can go without a gap.
 	f.dropLeftover()
@@ -359,16 +429,28 @@ func (f *WindowsFirewall) dropLeftover() {
 
 // SetTunnelRequirement declares what the active tunnel's own config currently needs.
 func (f *WindowsFirewall) SetTunnelRequirement(v4, v6 bool) error {
+	// Routers set it on every change, mostly to what it was
+	changed := f.tunnelReqV4.Load() != v4 || f.tunnelReqV6.Load() != v6
+	err := f.setTunnelRequirement(v4, v6)
+	if changed {
+		// The kill switch's pass set follows the requirement too, see SetTunnelScope
+		firewall.NotifyChange()
+	}
+	return err
+}
+
+func (f *WindowsFirewall) setTunnelRequirement(v4, v6 bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.tunnelReqV4.Store(v4)
 	f.tunnelReqV6.Store(v6)
+	f.refreshKillSwitchNetworks()
 	return f.reconcile()
 }
 
 // SetIndependentLockdown turns the manual kill switch on/off. Turning it off releases a
 // family only if the active tunnel doesn't also require it.
-func (f *WindowsFirewall) SetIndependentLockdown(enabled bool) error {
+func (f *WindowsFirewall) doSetIndependentLockdown(enabled bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.persistKillSwitch.Store(enabled)
@@ -520,7 +602,7 @@ func (f *WindowsFirewall) removeRules(rules []*wf.Rule) error {
 	return nil
 }
 
-func (f *WindowsFirewall) Disable() error {
+func (f *WindowsFirewall) doDisable() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.ensureSession(); err != nil {
@@ -547,6 +629,7 @@ func (f *WindowsFirewall) Disable() error {
 		log.Error(tag, "Failed to close WFP session: %v", err)
 	}
 	f.session = nil
+	f.releaseGuests()
 
 	f.tunRules = nil
 	f.localAddrRules = nil
@@ -560,7 +643,8 @@ func (f *WindowsFirewall) Disable() error {
 	f.tunnelReqV4.Store(false)
 	f.tunnelReqV6.Store(false)
 	f.persistKillSwitch.Store(false)
-	f.tunnelExcepts = nil
+	f.scope = firewall.Scope{}
+	f.refreshKillSwitchNetworks()
 	log.Debug(tag, "Firewall fully disabled")
 	return nil
 }
@@ -658,7 +742,7 @@ func (f *WindowsFirewall) ourRules() ([]*wf.Rule, error) {
 func (f *WindowsFirewall) HasLeftoverRules() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return len(f.leftover) > 0
+	return len(f.leftover) > 0 || f.guestLeftover
 }
 
 // Release closes the session. The session isn't dynamic, so the rules stay enforced.
@@ -995,4 +1079,45 @@ func (f *WindowsFirewall) permitTunInterface(w weight) error {
 	}
 	f.tunRules = append(f.tunRules, rules...)
 	return nil
+}
+
+// The kill switch and local network changes, reported to firewall.OnChange after the lock is
+// released. Turning the kill switch on is reported before the rules change as well, so per-app
+// split tunneling cuts its bypassed connections first and none of them is open while the rules
+// go in.
+func (f *WindowsFirewall) SetIndependentLockdown(enabled bool) error {
+	// A failed change goes back to the earlier state, so the app can show the kill switch as it
+	// really is. Reapplying also clears rules a failed enable left part way. A failed disable
+	// stays on.
+	prev := f.persistKillSwitch.Load()
+	if enabled {
+		f.persistKillSwitch.Store(true)
+		firewall.NotifyChange()
+	}
+	err := f.doSetIndependentLockdown(enabled)
+	if err != nil && prev != enabled {
+		if rerr := f.doSetIndependentLockdown(prev); rerr != nil {
+			log.Error(tag, "restore kill switch state: %v", rerr)
+		}
+	}
+	firewall.NotifyChange()
+	return err
+}
+
+func (f *WindowsFirewall) AllowLocalNetworks(addrs []netip.Prefix) error {
+	err := f.doAllowLocalNetworks(addrs)
+	firewall.NotifyChange()
+	return err
+}
+
+func (f *WindowsFirewall) RemoveLocalNetworks() error {
+	err := f.doRemoveLocalNetworks()
+	firewall.NotifyChange()
+	return err
+}
+
+func (f *WindowsFirewall) Disable() error {
+	err := f.doDisable()
+	firewall.NotifyChange()
+	return err
 }

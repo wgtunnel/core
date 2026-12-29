@@ -31,6 +31,13 @@ object DesktopFirewall {
 
     private val available by lazy { loadBackendNativeLibrary() }
 
+    /**
+     * Whether the kill switch is on, read from the firewall. A failed disable leaves it on even
+     * though the backend's status already says off.
+     */
+    fun killSwitchEnabled(): Boolean =
+        available && DesktopKillSwitchNative.getKillSwitchStatus() == 1
+
     /** Rules an earlier daemon left enforced, read from the OS. */
     fun hasLeftoverRules(): Boolean = available && DesktopFirewallNative.hasLeftoverRules() == 1
 

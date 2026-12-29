@@ -185,6 +185,19 @@ func (s *SplitTUN) toEntry(pkt []byte) {
 	}
 }
 
+// Release returns a send for packets held below the split, by the app split engine, that routes
+// each as Read would have: into the entry when the entry's routes win, else to next. The engine
+// runs only where strict split tunneling's gate doesn't, so there is no gate to pass here.
+func (s *SplitTUN) Release(next func([]byte)) func([]byte) {
+	return func(pkt []byte) {
+		if dst, ok := destination(pkt); ok && lookupEntry(s.routes, dst) {
+			s.toEntry(pkt)
+			return
+		}
+		next(pkt)
+	}
+}
+
 // ReleaseOutboundPacket sends a packet strict split tunneling held while judging its flow.
 func (s *SplitTUN) ReleaseOutboundPacket(packet []byte) { s.toEntry(packet) }
 

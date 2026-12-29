@@ -89,7 +89,8 @@ $(GRADLE_USER_HOME)/caches/golang/$(GO_TARBALL):
 	flock "$@.lock" -c ' \
 	[ -f "$@" ] && exit 0; \
 	curl -o "$@.tmp" "https://dl.google.com/go/$(GO_TARBALL)" && \
-	echo "$(GO_HASH_$(GO_PLATFORM))  $@.tmp" | sha256sum -c && \
+	got=$$( (sha256sum "$@.tmp" 2>/dev/null || shasum -a 256 "$@.tmp") | cut -d" " -f1) && \
+	{ [ -n "$$got" ] && [ "$$got" = "$(GO_HASH_$(GO_PLATFORM))" ] || { echo "$(GO_TARBALL): checksum \"$$got\" does not match \"$(GO_HASH_$(GO_PLATFORM))\"" >&2; rm -f "$@.tmp"; exit 1; }; } && \
 	mv "$@.tmp" "$@"'
 
 $(GO_DIR)/.prepared: $(GRADLE_USER_HOME)/caches/golang/$(GO_TARBALL) \

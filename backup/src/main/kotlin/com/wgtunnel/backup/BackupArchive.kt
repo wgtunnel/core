@@ -20,6 +20,13 @@ data class BackupManifest(
     val encrypted: Boolean = false,
     // Absent in backups made before format 2
     val formatVersion: Int = 1,
+    /**
+     * The desktop operating system that made the backup ([BackupArchive.OS_LINUX],
+     * [BackupArchive.OS_MACOS] or [BackupArchive.OS_WINDOWS]), as app rules only make sense there.
+     * Null from Android, and from desktop backups that didn't record it, which restores treat as
+     * another system.
+     */
+    val os: String? = null,
 )
 
 sealed interface DecodedBackup {
@@ -46,6 +53,9 @@ sealed interface DecodedBackup {
 object BackupArchive {
     const val PLATFORM_ANDROID = "android"
     const val PLATFORM_DESKTOP = "desktop"
+    const val OS_LINUX = "linux"
+    const val OS_MACOS = "macos"
+    const val OS_WINDOWS = "windows"
     const val FORMAT_VERSION = 2
     const val MIN_PASSWORD_LENGTH = 10
     const val MAX_BACKUP_BYTES = 64 * 1024 * 1024
@@ -135,6 +145,25 @@ object BackupArchive {
         if (manifest != null && manifest.schemaVersion != userVersion) return DecodedBackup.Invalid
         if (userVersion > appSchemaVersion) return DecodedBackup.NewerVersion
         return DecodedBackup.Ok(database, manifest)
+    }
+
+    /**
+     * A zip backup's manifest, read without a password, so the restore dialog can describe the
+     * backup before one is given. Unauthenticated: decisions use the manifest [read] returns.
+     */
+    fun peekManifest(bytes: ByteArray, displayName: String?): BackupManifest? {
+        if (extension(displayName) != "zip" || bytes.size > MAX_BACKUP_BYTES) return null
+        return runCatching {
+            ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+                generateSequence { zip.nextEntry }
+                    .firstOrNull { it.name == MANIFEST }
+                    ?.let { readEntry(zip) }
+                    ?.let {
+                        json.decodeFromString(BackupManifest.serializer(), it.decodeToString())
+                    }
+            }
+        }
+            .getOrNull()
     }
 
     /** Whether [read] needs a password for this file, so it can be asked for after picking it. */

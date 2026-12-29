@@ -56,9 +56,12 @@ type DarwinFirewall struct {
 
 	tunName   string
 	localNets []netip.Prefix
-	// the active tunnel's DisallowedIPs, passed with localNets
-	tunnelExcepts []netip.Prefix
-	peerPass      []netip.Prefix
+	// what the active tunnel routes, see firewall.Outside
+	scope    firewall.Scope
+	peerPass []netip.Prefix
+	// ksNets is KillSwitchNetworks, kept current under mu and read without it: the split engines
+	// ask on every decision, and mu is held through pfctl reloads
+	ksNets atomic.Pointer[[]netip.Prefix]
 	// listen ports of local proxy tunnels, which have no router to permit their peers
 	proxyPorts map[int32]uint16
 	// proxy listeners on a network address, open to the local network
@@ -144,31 +147,52 @@ func releaseSavedPFTokens(keep string) {
 	}
 }
 
-func (f *DarwinFirewall) SetPersist(enabled bool) { f.persistKillSwitch.Store(enabled) }
-func (f *DarwinFirewall) IsPersistent() bool      { return f.persistKillSwitch.Load() }
-func (f *DarwinFirewall) IsEnabled() bool         { return f.blockedV4.Load() || f.blockedV6.Load() }
+func (f *DarwinFirewall) SetPersist(enabled bool) {
+	// The split engines follow the flag through change notices alone
+	if f.persistKillSwitch.Swap(enabled) != enabled {
+		firewall.NotifyChange()
+	}
+}
+
+func (f *DarwinFirewall) IsPersistent() bool { return f.persistKillSwitch.Load() }
+func (f *DarwinFirewall) IsEnabled() bool    { return f.blockedV4.Load() || f.blockedV6.Load() }
 
 func (f *DarwinFirewall) SetTunnelRequirement(v4, v6 bool) error {
+	// Routers set it on every change, mostly to what it was
+	changed := f.tunnelReqV4.Load() != v4 || f.tunnelReqV6.Load() != v6
+	err := f.setTunnelRequirement(v4, v6)
+	if changed {
+		// The kill switch's pass set follows the requirement too, see SetTunnelScope
+		firewall.NotifyChange()
+	}
+	return err
+}
+
+func (f *DarwinFirewall) setTunnelRequirement(v4, v6 bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	defer f.refreshKillSwitchNetworks()
 	prev4, prev6 := f.tunnelReqV4.Load(), f.tunnelReqV6.Load()
 	f.tunnelReqV4.Store(v4)
 	f.tunnelReqV6.Store(v6)
 	if err := f.reconcileLocked(); err != nil {
 		f.tunnelReqV4.Store(prev4)
 		f.tunnelReqV6.Store(prev6)
+		f.reapplyLocked()
 		return err
 	}
 	return nil
 }
 
-func (f *DarwinFirewall) SetIndependentLockdown(enabled bool) error {
+// doSetIndependentLockdown applies enabled, and on failure goes back to prev and its rules. prev
+// comes from the caller, which may have set the flag already.
+func (f *DarwinFirewall) doSetIndependentLockdown(enabled, prev bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	prev := f.persistKillSwitch.Load()
 	f.persistKillSwitch.Store(enabled)
 	if err := f.reconcileLocked(); err != nil {
 		f.persistKillSwitch.Store(prev)
+		f.reapplyLocked()
 		return err
 	}
 	return nil
@@ -261,9 +285,10 @@ func (f *DarwinFirewall) UpdatePermittedRoutes(routes []netip.Prefix) error {
 	return f.reconcileLocked()
 }
 
-func (f *DarwinFirewall) AllowLocalNetworks(prefixes []netip.Prefix) error {
+func (f *DarwinFirewall) doAllowLocalNetworks(prefixes []netip.Prefix) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	defer f.refreshKillSwitchNetworks()
 	f.localNets = append([]netip.Prefix(nil), prefixes...)
 	if !f.IsEnabled() {
 		return nil
@@ -271,10 +296,19 @@ func (f *DarwinFirewall) AllowLocalNetworks(prefixes []netip.Prefix) error {
 	return f.reconcileLocked()
 }
 
-func (f *DarwinFirewall) SetTunnelExceptions(prefixes []netip.Prefix) error {
+func (f *DarwinFirewall) SetTunnelScope(s firewall.Scope) error {
+	err := f.setTunnelScope(s)
+	// The kill switch's pass set follows the scope: the engines re-decide against it now.
+	// Outside the lock, as they read the firewall.
+	firewall.NotifyChange()
+	return err
+}
+
+func (f *DarwinFirewall) setTunnelScope(s firewall.Scope) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.tunnelExcepts = append([]netip.Prefix(nil), prefixes...)
+	defer f.refreshKillSwitchNetworks()
+	f.scope = s
 	if !f.IsEnabled() {
 		return nil
 	}
@@ -282,17 +316,48 @@ func (f *DarwinFirewall) SetTunnelExceptions(prefixes []netip.Prefix) error {
 }
 
 func (f *DarwinFirewall) allowedNets() []netip.Prefix {
-	return append(append([]netip.Prefix(nil), f.localNets...), f.tunnelExcepts...)
+	ks := f.persistKillSwitch.Load()
+	var out []netip.Prefix
+	if req := f.tunnelReqV4.Load(); req || ks {
+		out = append(out, firewall.Outside(true, f.scope, f.localNets, ks, req)...)
+	}
+	if req := f.tunnelReqV6.Load(); req || ks {
+		out = append(out, firewall.Outside(false, f.scope, f.localNets, ks, req)...)
+	}
+	return out
 }
 
-func (f *DarwinFirewall) RemoveLocalNetworks() error {
+func (f *DarwinFirewall) doRemoveLocalNetworks() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	defer f.refreshKillSwitchNetworks()
 	f.localNets = nil
 	if !f.IsEnabled() {
 		return nil
 	}
 	return f.reconcileLocked()
+}
+
+func (f *DarwinFirewall) KillSwitchNetworks() []netip.Prefix {
+	if p := f.ksNets.Load(); p != nil {
+		return slices.Clone(*p)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return firewall.KillSwitchOutside(f.scope, f.localNets, f.tunnelReqV4.Load(), f.tunnelReqV6.Load())
+}
+
+// refreshKillSwitchNetworks recomputes KillSwitchNetworks after one of its inputs changed.
+// Caller holds mu.
+func (f *DarwinFirewall) refreshKillSwitchNetworks() {
+	v := firewall.KillSwitchOutside(f.scope, f.localNets, f.tunnelReqV4.Load(), f.tunnelReqV6.Load())
+	f.ksNets.Store(&v)
+}
+
+func (f *DarwinFirewall) LocalNetworks() []netip.Prefix {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.localNets)
 }
 
 func (f *DarwinFirewall) IsAllowLocalNetworksEnabled() bool {
@@ -301,30 +366,41 @@ func (f *DarwinFirewall) IsAllowLocalNetworksEnabled() bool {
 	return len(f.localNets) > 0
 }
 
-func (f *DarwinFirewall) Disable() error {
+func (f *DarwinFirewall) doDisable() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	defer f.refreshKillSwitchNetworks()
 	prev4, prev6 := f.tunnelReqV4.Load(), f.tunnelReqV6.Load()
 	prevPersist := f.persistKillSwitch.Load()
 	prevTun := f.tunName
 	prevPeer := f.peerPass
-	prevExcepts := f.tunnelExcepts
+	prevScope := f.scope
 	f.tunnelReqV4.Store(false)
 	f.tunnelReqV6.Store(false)
 	f.persistKillSwitch.Store(false)
 	f.tunName = ""
 	f.peerPass = nil
-	f.tunnelExcepts = nil
+	f.scope = firewall.Scope{}
 	if err := f.reconcileLocked(); err != nil {
-		f.tunnelExcepts = prevExcepts
+		f.scope = prevScope
 		f.tunnelReqV4.Store(prev4)
 		f.tunnelReqV6.Store(prev6)
 		f.persistKillSwitch.Store(prevPersist)
 		f.tunName = prevTun
 		f.peerPass = prevPeer
+		f.reapplyLocked()
 		return err
 	}
 	return nil
+}
+
+// reapplyLocked loads the rules for the state a failed change restored. The failed reconcile may
+// have loaded the new anchor before a later step failed, which would leave pf enforcing a state
+// the firewall no longer reports. Caller holds f.mu.
+func (f *DarwinFirewall) reapplyLocked() {
+	if err := f.reconcileLocked(); err != nil {
+		log.Error(tag, "restore pf rules: %v", err)
+	}
 }
 
 func (f *DarwinFirewall) reconcileLocked() error {
@@ -519,6 +595,12 @@ func (f *DarwinFirewall) buildRules(wantV4, wantV6 bool) string {
 	writeTable(&b, "wgtunnel_pass", pass)
 	peers := prefixTable(f.peerPass)
 	writeTable(&b, "wgtunnel_peers", peers)
+	var guestRoutes []string
+	if len(f.vmIfaces) > 0 {
+		writeTable(&b, "wgtunnel_private", prefixTable(firewall.PrivateRanges))
+		guestRoutes = prefixTable(firewall.PrivateRoutes(f.scope))
+		writeTable(&b, "wgtunnel_guest_routes", guestRoutes)
+	}
 	inbound := firewall.InboundPortList(f.proxyInbound)
 	if len(inbound) > 0 {
 		writeTable(&b, "wgtunnel_lan", prefixTable(firewall.LocalSources))
@@ -530,20 +612,43 @@ func (f *DarwinFirewall) buildRules(wantV4, wantV6 bool) string {
 	if f.tunName != "" && safeIface(f.tunName) {
 		fmt.Fprintf(&b, "pass quick on %s all flags any\n", f.tunName)
 	}
-	// A NAT guest arrives on a virtual NIC. Passing it lets the host forward
-	// the packet into the tun. if-bound keeps the state on that NIC, so the
-	// forwarded packet can't ride it out the physical NIC past the block below.
-	// Bridges that aren't virtual are not in this list.
+	// A NAT guest arrives on a virtual NIC. Passing what it sends beyond the local
+	// networks lets the host forward it into the tun. if-bound keeps the state on
+	// that NIC, so the forwarded packet can't ride it out the physical NIC past the
+	// block below. Traffic between the host and the guest is local network traffic
+	// and passes only where the table above allows it, as on the physical NIC. The
+	// tunnel's own routes inside private space, such as a corporate subnet, pass too,
+	// as on Windows. DHCP lets the guest get its address from the host. Bridges that
+	// aren't virtual are not in this list.
 	for _, name := range f.vmIfaces {
 		if name == f.tunName || !safeIface(name) {
 			continue
 		}
-		fmt.Fprintf(&b, "pass quick on %s all flags any keep state (if-bound)\n", name)
+		fmt.Fprintf(&b, "pass in quick on %s from any to ! <wgtunnel_private> flags any keep state (if-bound)\n", name)
+		if len(guestRoutes) > 0 {
+			fmt.Fprintf(&b, "pass in quick on %s from any to <wgtunnel_guest_routes> flags any keep state (if-bound)\n", name)
+		}
+		// DHCP between the guest and the host only, its state kept on the virtual NIC
+		fmt.Fprintf(&b, "pass in quick on %s proto udp from port 68 to { 255.255.255.255, (%s) } port 67 keep state (if-bound)\n", name, name)
+		fmt.Fprintf(&b, "pass out quick on %s proto udp from port 67 to port 68 keep state (if-bound)\n", name)
 	}
 
 	// Bootstrap sockets are marked via IP_TOS/IPV6_TCLASS. Any process can set
 	// that mark, so it only counts from root, which the daemon runs as.
 	fmt.Fprintf(&b, "pass out quick proto { tcp udp } all tos 0x%02x user root flags any\n", mark.DarwinBootstrapTOS)
+	// pf never matches tos on IPv6, so the daemon binds its IPv6 sockets in reserved local ports
+	if wantV6 {
+		writePortPass(&b, mark.DarwinBootstrapPorts6)
+	}
+
+	// The split tunneling engine's bypass sockets, root only like the bootstrap's. With the kill
+	// switch on they're dropped, and bypassed apps reach only the local networks passed below.
+	if !f.persistKillSwitch.Load() {
+		fmt.Fprintf(&b, "pass out quick proto { tcp udp } all tos 0x%02x user root flags any\n", mark.DarwinAppBypassTOS)
+		if wantV6 {
+			writePortPass(&b, mark.DarwinAppBypassPorts6)
+		}
+	}
 
 	// Root only, as macOS lets any app bind port 68. The DHCP client runs as root.
 	b.WriteString("pass out quick proto udp from port 68 to port 67 user root\n")
@@ -587,6 +692,11 @@ func (f *DarwinFirewall) buildRules(wantV4, wantV6 bool) string {
 		b.WriteString("block drop quick inet6 all\n")
 	}
 	return b.String()
+}
+
+// writePortPass passes the daemon's IPv6 sockets bound in r. Root only, like the tos rules.
+func writePortPass(b *strings.Builder, r mark.PortRange) {
+	fmt.Fprintf(b, "pass out quick inet6 proto { tcp udp } from any port %d:%d user root flags any\n", r.First, r.Last)
 }
 
 // keepLocked describes the traffic the anchor passes, for the state kill.
@@ -648,4 +758,39 @@ func writeTable(b *strings.Builder, name string, entries []string) {
 		return
 	}
 	fmt.Fprintf(b, "table <%s> persist { %s }\n", name, strings.Join(entries, ", "))
+}
+
+// The kill switch and local network changes, reported to firewall.OnChange after the lock is
+// released. Turning the kill switch on is reported before the rules change as well, so per-app
+// split tunneling cuts its bypassed connections first and none of them is open while the rules
+// go in.
+func (f *DarwinFirewall) SetIndependentLockdown(enabled bool) error {
+	// A failed change keeps the earlier state and reloads its rules, as on Linux and Windows, so
+	// the app can show the kill switch as it really is.
+	prev := f.persistKillSwitch.Load()
+	if enabled {
+		f.persistKillSwitch.Store(true)
+		firewall.NotifyChange()
+	}
+	err := f.doSetIndependentLockdown(enabled, prev)
+	firewall.NotifyChange()
+	return err
+}
+
+func (f *DarwinFirewall) AllowLocalNetworks(prefixes []netip.Prefix) error {
+	err := f.doAllowLocalNetworks(prefixes)
+	firewall.NotifyChange()
+	return err
+}
+
+func (f *DarwinFirewall) RemoveLocalNetworks() error {
+	err := f.doRemoveLocalNetworks()
+	firewall.NotifyChange()
+	return err
+}
+
+func (f *DarwinFirewall) Disable() error {
+	err := f.doDisable()
+	firewall.NotifyChange()
+	return err
 }

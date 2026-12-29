@@ -38,8 +38,8 @@ const tag = "Router"
 var errRouteExists = errors.New("route exists")
 
 type darwinRouter struct {
-	// exceptions is the tunnel's DisallowedIPs the firewall was last given
-	exceptions []netip.Prefix
+	// scope is what the tunnel routes, as the firewall was last given it
+	scope firewall.Scope
 	// mu serializes Set with the route watcher.
 	mu sync.Mutex
 
@@ -199,15 +199,15 @@ func (r *darwinRouter) Close() error {
 		_ = r.fw.RemoveTunnelBypasses(r.iface)
 		_ = r.fw.SetTunnelRequirement(false, false)
 	}
-	syncExceptions(r.fw, &r.exceptions, nil)
+	syncScope(r.fw, &r.scope, nil)
 	log.Debug(tag, "Router closed")
 	return nil
 }
 
 func (r *darwinRouter) syncFirewallState(newC *router.Config) error {
-	syncExceptions(r.fw, &r.exceptions, newC)
-	requiresKSv4 := familyIsolated(newC, true)
-	requiresKSv6 := familyIsolated(newC, false)
+	syncScope(r.fw, &r.scope, newC)
+	requiresKSv4 := familyGuarded(newC, true)
+	requiresKSv6 := familyGuarded(newC, false)
 	requiresKS := requiresKSv4 || requiresKSv6
 
 	if !requiresKS && !r.fw.IsEnabled() {

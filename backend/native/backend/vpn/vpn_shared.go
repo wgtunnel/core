@@ -97,6 +97,8 @@ func startVpnDevice(
 		log.Error(tag, "DNS wrap: %v", err)
 		return -1
 	}
+	// Per-app split tunneling decides each flow before WireGuard or the entry hop sees it
+	wrapped = wrapAppSplit(wrapped, conf.Device.DNS)
 	tun := hop.NewSplitTUN(wrapped, outer, routes)
 
 	statusCB := func(code device.StatusCode) {
@@ -112,6 +114,7 @@ func startVpnDevice(
 	)
 
 	roaming.ApplyRoaming(tunDevice)
+	releaseHeld(wrapped, tun, tunDevice)
 
 	ipcRequest, err := wireproxyawg.CreateIPCRequest(conf.Device, false)
 	if err != nil {
@@ -292,4 +295,18 @@ func version() *C.char {
 func setPacketTtl(ttl int32) {
 	bind.SetPacketTTL(int(ttl))
 	log.Debug(tag, "Packet TTL set to %d", bind.PacketTTL())
+}
+
+// releaseHeld lets the app split engine decide new flows off the TUN read path: the packets it
+// holds meanwhile go to WireGuard as if read, through the hop split when there is one.
+func releaseHeld(engine, top tun.Device, dev *device.Device) {
+	r, ok := engine.(interface{ SetRelease(func([]byte)) })
+	if !ok {
+		return
+	}
+	send := dev.ReleaseOutboundPacket
+	if s, ok := top.(*hop.SplitTUN); ok {
+		send = s.Release(send)
+	}
+	r.SetRelease(send)
 }

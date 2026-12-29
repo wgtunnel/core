@@ -3,6 +3,7 @@
 package main
 
 import (
+	_ "github.com/wgtunnel/backend/appsplit"
 	_ "github.com/wgtunnel/backend/bootstrap"
 	_ "github.com/wgtunnel/backend/dns/transport/local"
 	_ "github.com/wgtunnel/backend/handle"
