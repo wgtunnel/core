@@ -94,6 +94,7 @@ class AutoTunnelReconciler(
     private var job: Job? = null
     private var noInternetJob: Job? = null
     private var wifiStopJob: Job? = null
+    private var overrideGraceJob: Job? = null
     private var revokeJob: Job? = null
     private var trialJob: Job? = null
     private val wake = MutableStateFlow(0)
@@ -107,6 +108,8 @@ class AutoTunnelReconciler(
     private var lastNetworkKey: String? = null
     // Last connected network, so dropping to no network and back to it keeps the user override
     @Volatile private var lastConnectedKey: String? = null
+    // The network the user override was set on, see updateFingerprint
+    @Volatile private var overrideKey: String? = null
 
     /**
      * Tunnels found unreachable on [networkKey], and fallbacks on trial with when they started.
@@ -150,6 +153,7 @@ class AutoTunnelReconciler(
         hasUserOverride = false
         lastNetworkKey = null
         lastConnectedKey = null
+        overrideKey = null
         wasUsable = false
         wasValidated = false
         validatedKey = null
@@ -183,6 +187,7 @@ class AutoTunnelReconciler(
         job = null
         cancelNoInternetStop()
         cancelWifiStopWait()
+        cancelOverrideGrace()
         cancelRevokeWait()
         trialJob?.cancel()
         trialJob = null
@@ -193,6 +198,9 @@ class AutoTunnelReconciler(
             log.d { "User override on current network, pausing auto decisions" }
         }
         hasUserOverride = true
+        overrideKey = lastConnectedKey
+        // An override set during a grace belongs to the new network
+        cancelOverrideGrace()
     }
 
     /**
@@ -220,6 +228,8 @@ class AutoTunnelReconciler(
                 } else {
                     log.i { "VPN revoked, pausing auto decisions until the network changes" }
                     hasUserOverride = true
+                    overrideKey = lastConnectedKey
+                    cancelOverrideGrace()
                 }
                 revokePending = false
             }
@@ -459,8 +469,7 @@ class AutoTunnelReconciler(
         if (
             snapshot.network.type != AutoTunnelNetworkType.DISCONNECTED && lastConnectedKey != key
         ) {
-            if (hasUserOverride) log.d { "Network changed, clearing user override" }
-            hasUserOverride = false
+            updateOverride(key, snapshot.policy.wifiStopDelay)
             if (failover.failed.isNotEmpty()) {
                 log.i { "Network changed, clearing unreachable tunnels ${failover.failed}" }
             }
@@ -485,6 +494,44 @@ class AutoTunnelReconciler(
             wasValidated = validated
             validatedKey = key
         }
+    }
+
+    // A user override ends when the network changes, but only once the new network has lasted the
+    // policy's Wi-Fi stop delay. A Wi-Fi that drops for a moment keeps the user's choice.
+    // Coming back to the override's network ends the wait.
+    // The wait only applies while a tunnel is running, so an override that stopped the tunnels
+    // ends right away.
+    private fun updateOverride(key: String, grace: Duration) {
+        if (!hasUserOverride) return
+        if (key == overrideKey) {
+            if (overrideGraceJob?.isActive == true) {
+                log.d { "Back on the user override's network, keeping it" }
+            }
+            cancelOverrideGrace()
+            return
+        }
+        if (grace <= Duration.ZERO || activeTunnelIds().isEmpty()) {
+            log.d { "Network changed, clearing user override" }
+            hasUserOverride = false
+            return
+        }
+        if (overrideGraceJob?.isActive == true) return
+        log.d { "Network changed, keeping user override for $grace" }
+        overrideGraceJob = scope.launch {
+            delay(grace)
+            host.exclusively { _ ->
+                if (hasUserOverride && lastConnectedKey != overrideKey) {
+                    log.d { "Network changed $grace ago, clearing user override" }
+                    hasUserOverride = false
+                }
+            }
+            wake.update { it + 1 }
+        }
+    }
+
+    private fun cancelOverrideGrace() {
+        overrideGraceJob?.cancel()
+        overrideGraceJob = null
     }
 
     // Grace period so flaky networks and transitions don't drop the tunnel
