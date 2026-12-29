@@ -148,6 +148,42 @@ func v6(proto uint8, dst netip.Addr, dstPort uint16, payload []byte, ext bool) [
 	return p
 }
 
+// ext is an IPv6 extension header for v6x: 0 hop-by-hop, 43 routing, 60 destination options,
+// 51 authentication, 44 fragment (frag holds the offset in 8-byte units shifted left by 3, and
+// the more-fragments flag in its lowest bit).
+type ext struct {
+	kind uint8
+	frag uint16
+}
+
+// v6x builds an IPv6 packet with extension headers between the IPv6 and transport headers.
+func v6x(proto uint8, dst netip.Addr, dstPort uint16, payload []byte, exts ...ext) []byte {
+	base := v6(proto, dst, dstPort, payload, false)
+	var hdrs []byte
+	for i, e := range exts {
+		var h []byte
+		switch e.kind {
+		case 51:
+			h = make([]byte, 16)
+			h[1] = 2 // (2+2)*4 bytes
+		case 44:
+			h = make([]byte, 8)
+			binary.BigEndian.PutUint16(h[2:4], e.frag)
+		default:
+			h = make([]byte, 8)
+		}
+		h[0] = proto
+		if i+1 < len(exts) {
+			h[0] = exts[i+1].kind
+		}
+		hdrs = append(hdrs, h...)
+	}
+	p := append(append(append([]byte(nil), base[:40]...), hdrs...), base[40:]...)
+	p[6] = exts[0].kind
+	binary.BigEndian.PutUint16(p[4:6], uint16(len(p)-40))
+	return p
+}
+
 type outcome string
 
 const (
@@ -205,7 +241,12 @@ func TestTransitDecisions(t *testing.T) {
 		{"udp 53 local suffix to other server", v4(17, foreignV4, 53, query("printer.lan"), 5, 0), [3]outcome{reply, reply, reply}},
 		{"udp 53 to our plain upstream", v4(17, upstreamV4, 53, q, 5, 0), [3]outcome{pass, pass, pass}},
 		{"udp 53 empty", v4(17, foreignV4, 53, nil, 5, 0), [3]outcome{drop, drop, drop}},
-		{"udp 53 behind a v6 extension header", v6(17, fakeV6, 53, q, true), [3]outcome{pass, pass, pass}},
+		{"udp 53 to tunnel dns behind a v6 hop-by-hop header", v6(17, fakeV6, 53, q, true), [3]outcome{reply, reply, reply}},
+		{"udp 53 to tunnel dns behind a v6 authentication header", v6x(17, fakeV6, 53, q, ext{kind: 51}), [3]outcome{reply, reply, reply}},
+		{"udp 53 to other server behind v6 options and routing headers", v6x(17, foreignV6, 53, q, ext{kind: 60}, ext{kind: 43}), [3]outcome{pass, drop, reply}},
+		{"udp 53 to tunnel dns, unfragmented v6 fragment header", v6x(17, fakeV6, 53, q, ext{kind: 44}), [3]outcome{reply, reply, reply}},
+		{"udp 53 behind too many v6 extension headers", v6x(17, fakeV6, 53, q, ext{}, ext{}, ext{}, ext{}, ext{}, ext{}, ext{}, ext{}, ext{}), [3]outcome{pass, pass, pass}},
+		{"v6 extension header cut short", v6x(17, fakeV6, 53, nil, ext{kind: 60})[:45], [3]outcome{pass, pass, pass}},
 
 		{"tcp 53 to tunnel dns", v4(6, fakeV4, 53, nil, 5, 0), [3]outcome{drop, drop, drop}},
 		{"tcp 53 to other server", v4(6, foreignV4, 53, nil, 5, 0), [3]outcome{pass, drop, drop}},
@@ -214,10 +255,13 @@ func TestTransitDecisions(t *testing.T) {
 		{"tcp 853 dot", v4(6, foreignV4, 853, nil, 5, 0), [3]outcome{pass, reject, pass}},
 		{"udp 853 doq", v4(17, foreignV4, 853, make([]byte, 32), 5, 0), [3]outcome{pass, reject, pass}},
 		{"tcp 853 dot v6", v6(6, foreignV6, 853, nil, false), [3]outcome{pass, reject, pass}},
+		{"tcp 853 dot behind a v6 extension header", v6x(6, foreignV6, 853, nil, ext{kind: 0}), [3]outcome{pass, reject, pass}},
+		{"tcp 53 to other server behind a v6 extension header", v6x(6, foreignV6, 53, nil, ext{kind: 60}), [3]outcome{pass, drop, drop}},
 		{"tcp 853 to our dot upstream", v4(6, dotV4, 853, nil, 5, 0), [3]outcome{pass, pass, pass}},
 
-		// A later fragment has no ports: the bytes where they'd be are read as ports all the same
-		{"later fragment, bytes look like udp 53", v4(17, foreignV4, 53, q, 5, 100), [3]outcome{pass, drop, reply}},
+		// A later fragment has no ports: the bytes where they'd be are another packet's payload
+		{"later fragment, bytes look like udp 53", v4(17, foreignV4, 53, q, 5, 100), [3]outcome{pass, pass, pass}},
+		{"later v6 fragment, bytes look like udp 53", v6x(17, foreignV6, 53, q, ext{kind: 44, frag: 100 << 3}), [3]outcome{pass, pass, pass}},
 		{"too short", []byte{0x45, 0, 0, 10, 0, 0, 0, 0, 64, 17}, [3]outcome{pass, pass, pass}},
 		{"ip version 5", append([]byte{0x50}, make([]byte, 59)...), [3]outcome{pass, pass, pass}},
 		{"empty", nil, [3]outcome{pass, pass, pass}},
@@ -287,7 +331,7 @@ func TestDNSCandidateMatchesParser(t *testing.T) {
 			} else {
 				p[0] = 0x60
 				if len(p) > 6 {
-					p[6] = []byte{6, 17, 58, 0}[r.IntN(4)]
+					p[6] = []byte{6, 17, 58, 0, 44, 60}[r.IntN(6)]
 				}
 				if len(p) >= 44 {
 					binary.BigEndian.PutUint16(p[42:], ports[r.IntN(len(ports))])
@@ -299,5 +343,45 @@ func TestDNSCandidateMatchesParser(t *testing.T) {
 		if got := dnsCandidate(p); got != acts {
 			t.Fatalf("packet % x: dnsCandidate %v, parser path acts %v", p, got, acts)
 		}
+	}
+}
+
+// The first fragment of a DNS query that doesn't fit in one packet is judged the same in both
+// families: policy applies to it, as it holds the ports.
+func TestFirstFragmentSameInBothFamilies(t *testing.T) {
+	q := query("example.com")
+	v4First := v4(17, foreignV4, 53, q, 5, 0x2000) // more fragments
+	binary.BigEndian.PutUint16(v4First[24:26], uint16(8+len(q)+100))
+	v6First := v6x(17, foreignV6, 53, q, ext{kind: 44, frag: 1})
+	binary.BigEndian.PutUint16(v6First[52:54], uint16(8+len(q)+100))
+	for _, policy := range []string{"allow", "drop", "redirect"} {
+		w4, rec4 := newTestWrapper(t, policy)
+		w6, rec6 := newTestWrapper(t, policy)
+		got4, got6 := classify(t, w4, rec4, v4First), classify(t, w6, rec6, v6First)
+		if got4 != got6 {
+			t.Errorf("%s: v4 first fragment %s, v6 %s", policy, got4, got6)
+		}
+		if policy == "allow" && got6 != pass || policy == "drop" && got6 != drop {
+			t.Errorf("%s: first fragment %s", policy, got6)
+		}
+	}
+}
+
+// A reset for a packet with IPv6 extension headers answers its real ports.
+func TestRejectBehindIPv6ExtensionHeaders(t *testing.T) {
+	p, err := parseIPPacket(v6x(6, foreignV6, 853, nil, ext{kind: 0}, ext{kind: 60}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := buildReject(p)
+	if err != nil || out == nil {
+		t.Fatalf("reject: %v", err)
+	}
+	r, err := parseIPPacket(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.SrcPort != 853 || r.DstPort != 40000 || r.SrcIP != foreignV6 || r.DstIP != appV6 {
+		t.Fatalf("reset %s:%d -> %s:%d", r.SrcIP, r.SrcPort, r.DstIP, r.DstPort)
 	}
 }

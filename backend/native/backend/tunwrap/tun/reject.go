@@ -32,11 +32,9 @@ func buildReject(orig *parsedPacket) ([]byte, error) {
 	}
 }
 
+// l4Offset is where the TCP or UDP header starts, after any IPv6 extension headers.
 func l4Offset(orig *parsedPacket) int {
-	if orig.IPVersion == 4 {
-		return orig.IPHeaderLen
-	}
-	return 40
+	return orig.IPHeaderLen
 }
 
 func buildTCPReset(orig *parsedPacket) ([]byte, error) {

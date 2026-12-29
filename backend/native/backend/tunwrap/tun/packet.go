@@ -9,14 +9,17 @@ import (
 const (
 	ipVersion4     = 4
 	ipHeaderMinLen = 20
+	ipv6HeaderLen  = 40
 	udpHeaderLen   = 8
+	// More would be unusual; a packet with more is passed on unparsed
+	maxIPv6ExtHeaders = 8
 )
 
 // parsedPacket holds the bits we need for DNS hijacking
 type parsedPacket struct {
 	Raw          []byte
 	IPVersion    int
-	IPHeaderLen  int
+	IPHeaderLen  int // up to the TCP or UDP header, IPv6 extension headers included
 	SrcIP        netip.Addr
 	DstIP        netip.Addr
 	Protocol     uint8 // 17 = UDP
@@ -40,16 +43,19 @@ func dnsCandidate(packet []byte) bool {
 		return false
 	case packet[0]>>4 == 4:
 		ihl := int(packet[0]&0x0f) * 4
-		if ihl < ipHeaderMinLen || len(packet) < ihl+4 {
+		if ihl < ipHeaderMinLen || len(packet) < ihl+4 || ipv4LaterFragment(packet) {
 			return false
 		}
 		proto, portOff = packet[9], ihl+2
 	case packet[0]>>4 == 6:
-		if len(packet) < 40+4 {
+		if len(packet) < ipv6HeaderLen+4 {
 			return false
 		}
-		// No extension header walk, as in parseIPv6
-		proto, portOff = packet[6], 42
+		next, l4, _, ok := ipv6Transport(packet)
+		if !ok {
+			return false
+		}
+		proto, portOff = next, l4+2
 	default:
 		return false
 	}
@@ -74,6 +80,44 @@ func parseIPPacket(packet []byte) (*parsedPacket, error) {
 	}
 }
 
+// ipv4LaterFragment reports whether an IPv4 packet is a fragment after the first. It holds no
+// TCP or UDP header: the bytes where the ports would be are another packet's payload.
+func ipv4LaterFragment(packet []byte) bool {
+	return binary.BigEndian.Uint16(packet[6:8])&0x1fff != 0
+}
+
+// ipv6Transport finds the TCP or UDP header after an IPv6 packet's extension headers: its
+// protocol, its offset, and whether the packet is the first fragment of several. ok is false for
+// anything else, a fragment after the first included, as it holds no ports. Doesn't allocate.
+func ipv6Transport(packet []byte) (proto uint8, l4 int, firstFragment bool, ok bool) {
+	next, off := packet[6], ipv6HeaderLen
+	for range maxIPv6ExtHeaders {
+		switch next {
+		case 6, 17:
+			return next, off, firstFragment, len(packet) >= off+4
+		case 0, 43, 60, 135, 139, 140: // hop-by-hop, routing, destination options, mobility, HIP, shim6
+			if len(packet) < off+2 {
+				return 0, 0, false, false
+			}
+			next, off = packet[off], off+(int(packet[off+1])+1)*8
+		case 51: // authentication header, counted in 4-byte units
+			if len(packet) < off+2 {
+				return 0, 0, false, false
+			}
+			next, off = packet[off], off+(int(packet[off+1])+2)*4
+		case 44: // fragment
+			if len(packet) < off+8 || binary.BigEndian.Uint16(packet[off+2:off+4])>>3 != 0 {
+				return 0, 0, false, false
+			}
+			firstFragment = packet[off+3]&1 == 1 // more fragments follow
+			next, off = packet[off], off+8
+		default:
+			return 0, 0, false, false
+		}
+	}
+	return 0, 0, false, false
+}
+
 func parseIPv4(packet []byte) (*parsedPacket, error) {
 	if len(packet) < ipHeaderMinLen+4 { // ports at least
 		return nil, fmt.Errorf("packet too short")
@@ -81,6 +125,9 @@ func parseIPv4(packet []byte) (*parsedPacket, error) {
 	ihl := int(packet[0]&0x0f) * 4
 	if ihl < ipHeaderMinLen || len(packet) < ihl+4 {
 		return nil, fmt.Errorf("invalid IPv4 header length")
+	}
+	if ipv4LaterFragment(packet) {
+		return nil, fmt.Errorf("later fragment")
 	}
 	protocol := packet[9]
 	if protocol != 6 && protocol != 17 {
@@ -113,38 +160,44 @@ func parseIPv4(packet []byte) (*parsedPacket, error) {
 }
 
 func parseIPv6(packet []byte) (*parsedPacket, error) {
-	if len(packet) < 40+4 {
+	if len(packet) < ipv6HeaderLen+4 {
 		return nil, fmt.Errorf("ipv6 packet too short")
 	}
-	next := packet[6]
-	if next != 6 && next != 17 {
-		// no extension-header walk — good enough for this
+	next, l4, firstFragment, ok := ipv6Transport(packet)
+	if !ok {
 		return nil, fmt.Errorf("not TCP/UDP")
 	}
 	srcIP := netip.AddrFrom16([16]byte(packet[8:24]))
 	dstIP := netip.AddrFrom16([16]byte(packet[24:40]))
-	srcPort := binary.BigEndian.Uint16(packet[40:42])
-	dstPort := binary.BigEndian.Uint16(packet[42:44])
+	srcPort := binary.BigEndian.Uint16(packet[l4 : l4+2])
+	dstPort := binary.BigEndian.Uint16(packet[l4+2 : l4+4])
 
 	p := &parsedPacket{
-		Raw:       packet,
-		IPVersion: 6,
-		SrcIP:     srcIP,
-		DstIP:     dstIP,
-		Protocol:  next,
-		SrcPort:   srcPort,
-		DstPort:   dstPort,
+		Raw:         packet,
+		IPVersion:   6,
+		IPHeaderLen: l4,
+		SrcIP:       srcIP,
+		DstIP:       dstIP,
+		Protocol:    next,
+		SrcPort:     srcPort,
+		DstPort:     dstPort,
 	}
 	// A UDP header cut short has no length to read: no payload, as in parseIPv4
-	if next == 17 && len(packet) >= 40+udpHeaderLen {
-		udpLen := int(binary.BigEndian.Uint16(packet[44:46]))
-		if udpLen >= 8 && 40+udpLen <= len(packet) {
-			p.TotalLen = 40 + udpLen
-			p.UDPHeaderOff = 40
-			p.PayloadOff = 48
-			p.Payload = packet[48 : 40+udpLen]
-			p.Raw = packet[:p.TotalLen]
+	if next == 17 && len(packet) >= l4+udpHeaderLen {
+		udpLen := int(binary.BigEndian.Uint16(packet[l4+4 : l4+6]))
+		switch {
+		case udpLen >= udpHeaderLen && l4+udpLen <= len(packet):
+			p.TotalLen = l4 + udpLen
+		case firstFragment:
+			// The rest is in later fragments: the payload is what this one holds, as in parseIPv4
+			p.TotalLen = len(packet)
+		default:
+			return p, nil
 		}
+		p.UDPHeaderOff = l4
+		p.PayloadOff = l4 + udpHeaderLen
+		p.Payload = packet[p.PayloadOff:p.TotalLen]
+		p.Raw = packet[:p.TotalLen]
 	}
 	return p, nil
 }
