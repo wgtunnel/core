@@ -381,6 +381,13 @@ data class Config(
                 lastHandshakeNanos = m.getLong("LastHandshakeNanos", "Peer"),
                 txBytes = m.getLong("TxBytes", "Peer"),
                 rxBytes = m.getLong("RxBytes", "Peer"),
+                health =
+                    when (m["Health"]) {
+                        "healthy" -> ActivePeer.Health.HEALTHY
+                        "unhealthy" -> ActivePeer.Health.UNHEALTHY
+                        else -> null
+                    },
+                healthReason = m["HealthReason"]?.takeIf { it.isNotEmpty() },
             )
 
         fun generatePublicKeyFromPrivateKey(privateKeyBase64: String): String {

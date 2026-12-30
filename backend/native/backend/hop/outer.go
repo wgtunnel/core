@@ -14,6 +14,7 @@ import (
 	wireproxyawg "github.com/artem-russkikh/wireproxy-awg"
 	"github.com/wgtunnel/backend/bind"
 	"github.com/wgtunnel/backend/log"
+	"github.com/wgtunnel/backend/peerhealth"
 	"github.com/wgtunnel/backend/roaming"
 	"github.com/wgtunnel/backend/util"
 )
@@ -70,16 +71,12 @@ func Start(config string, bypass bool) (*Outer, error) {
 		routes = append(routes, peer.AllowedIPs...)
 	}
 
-	statusCB := func(code device.StatusCode) {
-		if code != device.StatusHealthy {
-			log.Error(tag, "status %d", code)
-		}
-	}
+	// The entry hop's health is only logged, the inner tunnel's status covers the path
 	dev := device.NewDevice(
 		tun,
 		bind.NewBind(bypass),
 		log.WithTag(tag).DeviceLogger(),
-		statusCB,
+		peerhealth.New(tag, nil).OnStatus,
 	)
 	roaming.ApplyRoaming(dev)
 	if err := dev.IpcSet(setting.IpcRequest); err != nil {

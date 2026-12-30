@@ -14,7 +14,14 @@ data class ActivePeer(
     @SerialName("LastHandshakeNanos") val lastHandshakeNanos: Long? = null,
     @SerialName("TxBytes") val txBytes: Long? = null,
     @SerialName("RxBytes") val rxBytes: Long? = null,
+    @SerialName("Health") val health: Health? = null,
+    @SerialName("HealthReason") val healthReason: String? = null,
 ) {
+    @Serializable
+    enum class Health {
+        HEALTHY,
+        UNHEALTHY,
+    }
 
     val host: String?
         get() {

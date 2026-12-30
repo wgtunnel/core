@@ -504,7 +504,7 @@ internal class TunnelRecovery(
             }
 
             while (isActive) {
-                // Arm only on HandshakeFailure, not Starting/unknown
+                // Arm only on Unhealthy, not Starting/unknown
                 snapshots.first { it.shouldArmFailureRecovery }
                 log.i { "Recovery episode started for tunnel $tunnelId" }
                 refreshBudget()

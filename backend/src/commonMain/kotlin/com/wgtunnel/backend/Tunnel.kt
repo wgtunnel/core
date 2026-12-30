@@ -36,7 +36,7 @@ interface Tunnel {
         sealed class Up : State {
             data object Healthy : Up()
 
-            data object HandshakeFailure : Up()
+            data object Unhealthy : Up()
         }
 
         data object Down : State
@@ -49,7 +49,7 @@ interface Tunnel {
             fun fromNative(code: Int): State? {
                 return when (code) {
                     0 -> Up.Healthy
-                    1 -> Up.HandshakeFailure
+                    1 -> Up.Unhealthy
                     99 -> Down
                     else -> null
                 }
@@ -59,7 +59,7 @@ interface Tunnel {
         fun toNativeCode(): Int {
             return when (this) {
                 is Up.Healthy -> 0
-                is Up.HandshakeFailure -> 1
+                is Up.Unhealthy -> 1
                 is Down -> 99
                 is Starting,
                 is Stopping -> -1
@@ -80,11 +80,11 @@ interface Tunnel {
         /**
          * All recovery behaviour for this tunnel.
          *
-         * @param seamlessRecovery full tunnel bounce after sustained HandshakeFailure, maintaining
-         *   the current config and skipping deep device idle / Doze to prevent false positives
+         * @param seamlessRecovery full tunnel bounce after sustained Unhealthy, maintaining the
+         *   current config and skipping deep device idle / Doze to prevent false positives
          *   (screen-off is allowed so background traffic can recover). Episodes arm only on
-         *   HandshakeFailure (not Starting) and stay active until Healthy so bounce Down/Starting
-         *   does not reset the retry budget.
+         *   Unhealthy (not Starting) and stay active until Healthy so bounce Down/Starting does not
+         *   reset the retry budget.
          * @param dynamicDnsRecovery performs a fresh resolve bypassing the tunnel and updating the
          *   peers
          * @param ipv6Recovery based on IPStrategy settings. While Healthy, tries IPv6 endpoints
@@ -94,7 +94,7 @@ interface Tunnel {
          *   IPv6, forcing a switch to IPv4 endpoints.
          * @param ipv6Fallback runs once per failure episode when IPv4 peers still fail after the
          *   IPv4 attempts, trying their AAAA records and restoring IPv4 if IPv6 does not answer.
-         * @param bounceDelaySeconds wait after HandshakeFailure before a full bounce.
+         * @param bounceDelaySeconds wait after Unhealthy before a full bounce.
          */
         data class Recovery(
             val seamlessRecovery: Boolean,

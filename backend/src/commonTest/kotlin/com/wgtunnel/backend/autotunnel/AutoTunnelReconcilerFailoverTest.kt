@@ -44,7 +44,7 @@ class AutoTunnelReconcilerFailoverTest {
         override suspend fun start(id: Long) {
             if (id in broken) error("start failed")
             val state =
-                if (id in unreachable) Tunnel.State.Up.HandshakeFailure else Tunnel.State.Up.Healthy
+                if (id in unreachable) Tunnel.State.Up.Unhealthy else Tunnel.State.Up.Healthy
             status.update {
                 it.copy(
                     activeTunnels =
@@ -60,7 +60,7 @@ class AutoTunnelReconcilerFailoverTest {
         // Recovery only raises a stage while the tunnel is failing
         fun stage(id: Long, stage: RecoveryStage) =
             update(id) {
-                it.copy(recoveryStage = stage, transportState = Tunnel.State.Up.HandshakeFailure)
+                it.copy(recoveryStage = stage, transportState = Tunnel.State.Up.Unhealthy)
             }
 
         // Health returns a moment before recovery resets the stage

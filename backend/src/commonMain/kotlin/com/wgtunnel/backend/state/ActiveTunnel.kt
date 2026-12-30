@@ -39,12 +39,12 @@ data class ActiveTunnel(
 
     fun isTransportHealthy(): Boolean = transportState is Tunnel.State.Up.Healthy
 
-    fun isHandshakeFailure(): Boolean = transportState is Tunnel.State.Up.HandshakeFailure
+    fun isUnhealthy(): Boolean = transportState is Tunnel.State.Up.Unhealthy
 
-    // Start a failure recovery episode only after a real handshake failure.
+    // Start a failure recovery episode only once the tunnel reports Unhealthy.
     fun shouldArmFailureRecovery(hasUsableNetwork: Boolean): Boolean {
         if (!hasUsableNetwork) return false
-        return isHandshakeFailure()
+        return isUnhealthy()
     }
 
     // Keep a failure-recovery episode alive until the tunnel is healthy again.

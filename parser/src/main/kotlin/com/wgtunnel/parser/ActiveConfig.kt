@@ -90,6 +90,8 @@ data class ActiveConfig(val interfaceSection: InterfaceSection, val peers: List<
                         "rx_bytes" -> currentPeerMap?.put("RxBytes", value)
                         "udp_window" -> currentPeerMap?.put("UdpWindow", value)
                         "protocol_version" -> currentPeerMap?.put("ProtocolVersion", value)
+                        "health" -> currentPeerMap?.put("Health", value)
+                        "health_reason" -> currentPeerMap?.put("HealthReason", value)
                         "allowed_ip" -> {
                             val existing = currentPeerMap?.get("AllowedIPs") ?: ""
                             currentPeerMap?.put(

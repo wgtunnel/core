@@ -23,6 +23,7 @@ import (
 	"github.com/wgtunnel/backend/hop"
 	"github.com/wgtunnel/backend/ipc"
 	"github.com/wgtunnel/backend/log"
+	"github.com/wgtunnel/backend/peerhealth"
 	"github.com/wgtunnel/backend/roaming"
 	"github.com/wgtunnel/backend/statusnotify"
 	"github.com/wgtunnel/backend/tunwrap"
@@ -101,16 +102,17 @@ func startVpnDevice(
 	wrapped = wrapAppSplit(wrapped, conf.Device.DNS)
 	tun := hop.NewSplitTUN(wrapped, outer, routes)
 
-	statusCB := func(code device.StatusCode) {
-		// Serialized per tunnel, and skipped when Kotlin already applied this status.
+	// Peers report on their own, the tunnel is unhealthy when a peer in use is failing.
+	// Reports are serialized per tunnel, and skipped when Kotlin already applied this status.
+	health := peerhealth.New("VpnTun/"+interfaceName, func(code device.StatusCode) {
 		statusnotify.Report(tunHandle, int32(code))
-	}
+	})
 
 	tunDevice := device.NewDevice(
 		tun,
 		innerBind,
 		log.WithTag("VpnTun/"+interfaceName).DeviceLogger(),
-		statusCB,
+		health.OnStatus,
 	)
 
 	roaming.ApplyRoaming(tunDevice)

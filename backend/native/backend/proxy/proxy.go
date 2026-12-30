@@ -18,6 +18,7 @@ import (
 	"github.com/wgtunnel/backend/hop"
 	"github.com/wgtunnel/backend/ipc"
 	"github.com/wgtunnel/backend/log"
+	"github.com/wgtunnel/backend/peerhealth"
 	"github.com/wgtunnel/backend/roaming"
 	"github.com/wgtunnel/backend/statusnotify"
 	"github.com/wgtunnel/backend/tunwrap"
@@ -100,16 +101,17 @@ func startProxy(handle int32, ifName string, config string, uapiPath string, byp
 		return -1
 	}
 
-	statusCB := func(code device.StatusCode) {
-		// Serialized per tunnel, and skipped when Kotlin already applied this status.
+	// Peers report on their own, the tunnel is unhealthy when a peer in use is failing.
+	// Reports are serialized per tunnel, and skipped when Kotlin already applied this status.
+	health := peerhealth.New("ProxyTun/"+ifName, func(code device.StatusCode) {
 		statusnotify.Report(handle, int32(code))
-	}
+	})
 
 	tunDevice := device.NewDevice(
 		deviceTUN,
 		innerBind,
 		log.WithTag("ProxyTun/"+ifName).DeviceLogger(),
-		statusCB,
+		health.OnStatus,
 	)
 
 	roaming.ApplyRoaming(tunDevice)
