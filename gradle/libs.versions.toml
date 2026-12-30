@@ -22,7 +22,7 @@ lifecycle = "2.11.1"
 libsu = "6.0.0"
 
 # Desktop
-nucleusCoreRuntime = "3.0.9"
+nucleusCoreRuntime = "3.0.10"
 
 [libraries]
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinx-serialization" }
