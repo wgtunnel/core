@@ -2,7 +2,9 @@ package com.wgtunnel.backend.ping
 
 import kotlin.math.sqrt
 
-/** Round trips in milliseconds over [transmitted] echo requests, of the [received] that came back. */
+/**
+ * Round trips in milliseconds over [transmitted] echo requests, of the [received] that came back.
+ */
 data class PingStats(
     val transmitted: Int,
     val received: Int = 0,

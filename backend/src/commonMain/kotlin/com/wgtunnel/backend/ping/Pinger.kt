@@ -8,9 +8,7 @@ import java.net.InetAddress
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/**
- * ICMP echo through the native backend. Requests aren't kept out of a running tunnel.
- */
+/** ICMP echo through the native backend. Requests aren't kept out of a running tunnel. */
 object Pinger {
     private val log = Logger.withTag("Pinger")
     private val loaded by lazy { loadBackendNativeLibrary() }
@@ -22,12 +20,12 @@ object Pinger {
     suspend fun ping(host: String, count: Int = 3): PingStats =
         withContext(Dispatchers.IO) {
             runSuspendCatching {
-                    check(loaded) { "native backend library not loaded" }
-                    val ip = resolve(host.trim().removeSurrounding("[", "]"))
-                    val raw = pingSync(ip, count)
-                    if (raw.startsWith("ERR|")) error(raw.removePrefix("ERR|"))
-                    PingStats.of(count, raw.split(',').filter { it.isNotEmpty() }.map(String::toDouble))
-                }
+                check(loaded) { "native backend library not loaded" }
+                val ip = resolve(host.trim().removeSurrounding("[", "]"))
+                val raw = pingSync(ip, count)
+                if (raw.startsWith("ERR|")) error(raw.removePrefix("ERR|"))
+                PingStats.of(count, raw.split(',').filter { it.isNotEmpty() }.map(String::toDouble))
+            }
                 .getOrElse {
                     log.w(it) { "Ping failed" }
                     PingStats(count)

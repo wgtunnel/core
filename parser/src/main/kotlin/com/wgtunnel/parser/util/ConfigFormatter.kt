@@ -156,6 +156,8 @@ object ConfigFormatter {
         }
         peer.txBytes?.let { sb.appendLine("TxBytes = ${it.toHumanReadableByteSize()}") }
         peer.rxBytes?.let { sb.appendLine("RxBytes = ${it.toHumanReadableByteSize()}") }
+        peer.health?.let { sb.appendLine("Health = ${it.name.lowercase()}") }
+        peer.healthReason?.let { sb.appendLine("HealthReason = $it") }
     }
 
     private fun Long.toHumanReadableByteSize(): String {
