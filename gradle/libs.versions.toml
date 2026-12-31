@@ -5,7 +5,7 @@ android-minSdk = "26"
 android-compileSdk = "37"
 android-ndk = "28.2.13676358"
 jvm = "21"
-lib = "2.2.0"
+lib = "2.2.1"
 vanniktechMavenPublish = "0.37.0"
 ktfmt = "0.29.0"
 
@@ -22,7 +22,7 @@ lifecycle = "2.11.1"
 libsu = "6.0.0"
 
 # Desktop
-nucleusCoreRuntime = "3.0.9"
+nucleusCoreRuntime = "3.0.11"
 
 [libraries]
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinx-serialization" }
