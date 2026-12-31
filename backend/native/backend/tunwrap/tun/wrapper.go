@@ -3,6 +3,7 @@ package tun
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -28,7 +29,11 @@ const (
 	dnsSemWait       = 2 * time.Second
 	maxCacheEntries  = 512
 	noHandleCacheTTL = 30 * time.Second
-	tag              = "WrapperTun"
+	// maxStale is how long past its TTL an answer can still stand in when the upstream fails
+	maxStale = time.Hour
+	// staleTTL is the TTL of a stale answer, so the client asks again soon (RFC 8767)
+	staleTTL = 30
+	tag      = "WrapperTun"
 	// dotPort is DNS over TLS (TCP) and DNS over QUIC (UDP)
 	dotPort = 853
 )
@@ -36,6 +41,8 @@ const (
 type cacheEntry struct {
 	msg    *dns.Msg
 	expiry time.Time
+	// staleUntil is when the entry is dropped. Only answers can outlive expiry.
+	staleUntil time.Time
 }
 
 // WrapperTUN wraps a tun.Device for intercepts
@@ -293,11 +300,36 @@ func (f *WrapperTUN) cacheGet(q dns.Question) *dns.Msg {
 	if !ok {
 		return nil
 	}
-	if time.Now().After(e.expiry) {
+	now := time.Now()
+	if now.After(e.staleUntil) {
 		delete(f.cache, cacheKey(q))
 		return nil
 	}
+	if now.After(e.expiry) {
+		return nil
+	}
 	return e.msg.Copy()
+}
+
+// cacheGetStale returns an expired answer for q that is still within maxStale, with its TTLs
+// lowered to staleTTL, or nil.
+func (f *WrapperTUN) cacheGetStale(q dns.Question) *dns.Msg {
+	f.cacheMu.Lock()
+	defer f.cacheMu.Unlock()
+
+	e, ok := f.cache[cacheKey(q)]
+	if !ok || time.Now().After(e.staleUntil) {
+		return nil
+	}
+	msg := e.msg.Copy()
+	for _, section := range [][]dns.RR{msg.Answer, msg.Ns, msg.Extra} {
+		for _, rr := range section {
+			if rr.Header().Rrtype != dns.TypeOPT {
+				rr.Header().Ttl = staleTTL
+			}
+		}
+	}
+	return msg
 }
 
 func (f *WrapperTUN) cachePut(q dns.Question, msg *dns.Msg, ttl time.Duration) {
@@ -308,9 +340,9 @@ func (f *WrapperTUN) cachePut(q dns.Question, msg *dns.Msg, ttl time.Duration) {
 	key := cacheKey(q)
 
 	if _, exists := f.cache[key]; !exists && len(f.cache) >= maxCacheEntries {
-		// drop cache entries that have expired
+		// drop cache entries past their stale window
 		for k, e := range f.cache {
-			if now.After(e.expiry) {
+			if now.After(e.staleUntil) {
 				delete(f.cache, k)
 			}
 		}
@@ -331,7 +363,12 @@ func (f *WrapperTUN) cachePut(q dns.Question, msg *dns.Msg, ttl time.Duration) {
 		}
 	}
 
-	f.cache[key] = cacheEntry{msg: msg.Copy(), expiry: now.Add(ttl)}
+	expiry := now.Add(ttl)
+	staleUntil := expiry
+	if msg.Rcode == dns.RcodeSuccess && len(msg.Answer) > 0 {
+		staleUntil = expiry.Add(maxStale)
+	}
+	f.cache[key] = cacheEntry{msg: msg.Copy(), expiry: expiry, staleUntil: staleUntil}
 }
 
 // Returns 0 if caller should not cache
@@ -425,6 +462,10 @@ func (f *WrapperTUN) resolveAndReply(orig *parsedPacket) {
 			if local.IsNoHandleError(err) {
 				log.Debug(tag, "dns: reply name=%s rcode=SERVFAIL (local no handle)", logName)
 				f.cachePut(q, fail, noHandleCacheTTL)
+			} else if stale := f.cacheGetStale(q); stale != nil && !errors.Is(err, tunDns.ErrLocalBlockedByKillSwitch) {
+				// On a lossy link an old answer keeps a page or session going where a failure ends it
+				log.Debug(tag, "dns: exchange name=%s err=%v → stale answer", logName, err)
+				return stale, nil
 			} else {
 				log.Error(tag, "dns: exchange name=%s err=%v → SERVFAIL", logName, err)
 			}

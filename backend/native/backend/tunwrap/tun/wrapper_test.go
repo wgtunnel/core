@@ -3,9 +3,12 @@ package tun
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"math/rand/v2"
+	"net"
 	"net/netip"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -383,5 +386,82 @@ func TestRejectBehindIPv6ExtensionHeaders(t *testing.T) {
 	}
 	if r.SrcPort != 853 || r.DstPort != 40000 || r.SrcIP != foreignV6 || r.DstIP != appV6 {
 		t.Fatalf("reset %s:%d -> %s:%d", r.SrcIP, r.SrcPort, r.DstIP, r.DstPort)
+	}
+}
+
+// flaky answers with an A record until failing is set, then errors like a dead link.
+type flaky struct{ failing atomic.Bool }
+
+func (f *flaky) Exchange(_ context.Context, q *dns.Msg) (*dns.Msg, error) {
+	if f.failing.Load() {
+		return nil, errors.New("i/o timeout")
+	}
+	r := new(dns.Msg)
+	r.SetReply(q)
+	r.Answer = []dns.RR{&dns.A{
+		Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
+		A:   net.IPv4(192, 0, 2, 7),
+	}}
+	return r, nil
+}
+
+func (*flaky) Close() error { return nil }
+
+// An expired answer stands in for a failed lookup within maxStale, and only then.
+func TestStaleAnswerOnFailure(t *testing.T) {
+	up := &flaky{}
+	eng := tunDns.NewEngine()
+	eng.RegisterTransport("doh", up)
+	eng.SetRouter(tunDns.NewSimpleRouter(eng, "doh", func() bool { return false }))
+	rec := &recTUN{writes: make(chan []byte, 8)}
+	w, err := NewWrapperTUN(rec, eng, fakeV4.String(), "", "redirect", nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := func(name string) *dns.Msg {
+		t.Helper()
+		if !w.handleDNSIfNeeded(v4(17, fakeV4, 53, query(name), 5, 0)) {
+			t.Fatal("query not taken")
+		}
+		select {
+		case out := <-rec.writes:
+			p, err := parseIPPacket(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := new(dns.Msg)
+			if err := m.Unpack(p.Payload); err != nil {
+				t.Fatal(err)
+			}
+			return m
+		case <-time.After(time.Second):
+			t.Fatal("no reply")
+			return nil
+		}
+	}
+	age := func(name string, by time.Duration) {
+		w.cacheMu.Lock()
+		defer w.cacheMu.Unlock()
+		key := cacheKey(dns.Question{Name: dns.Fqdn(name), Qtype: dns.TypeA, Qclass: dns.ClassINET})
+		e := w.cache[key]
+		e.expiry = e.expiry.Add(-by)
+		e.staleUntil = e.staleUntil.Add(-by)
+		w.cache[key] = e
+	}
+
+	ask("example.com")
+	ask("old.example.com")
+	up.failing.Store(true)
+	age("example.com", 10*time.Minute)
+	age("old.example.com", 2*time.Hour)
+
+	if m := ask("example.com"); m.Rcode != dns.RcodeSuccess || len(m.Answer) != 1 || m.Answer[0].Header().Ttl != staleTTL {
+		t.Fatalf("expired answer within the stale window: got rcode %d, answers %v", m.Rcode, m.Answer)
+	}
+	if m := ask("old.example.com"); m.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("answer past the stale window: got rcode %d", m.Rcode)
+	}
+	if m := ask("new.example.com"); m.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("never answered name: got rcode %d", m.Rcode)
 	}
 }
