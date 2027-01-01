@@ -3,6 +3,7 @@ package com.wgtunnel.backend.features
 import co.touchlab.kermit.Logger
 import com.wgtunnel.parser.ActiveConfig
 import kotlin.time.Duration
+import kotlin.time.TimeSource
 import kotlinx.coroutines.*
 
 internal class ActiveConfigMonitor(
@@ -35,6 +36,8 @@ internal class ActiveConfigMonitor(
         var enabled = false
         var interval = Duration.ZERO
         var consecutiveMisses = 0
+        val speeds = PeerSpeeds()
+        val clock = TimeSource.Monotonic.markNow()
         while (isActive) {
             val nowEnabled = host.isEnabled()
             val nowInterval = host.interval()
@@ -57,6 +60,7 @@ internal class ActiveConfigMonitor(
             interval = nowInterval
 
             if (!nowEnabled) {
+                speeds.reset()
                 delay(nowInterval)
                 continue
             }
@@ -69,16 +73,20 @@ internal class ActiveConfigMonitor(
                         "no handle/config for tunnel $tunnelId (miss $consecutiveMisses), retrying"
                     }
                 }
+                speeds.reset()
                 delay(nowInterval)
                 continue
             }
             consecutiveMisses = 0
-            host.updateActiveConfig(config, host.getOuterActiveConfig())
+            val withSpeeds =
+                speeds.apply(config, clock.elapsedNow().inWholeMilliseconds, nowInterval)
+            host.updateActiveConfig(withSpeeds, host.getOuterActiveConfig())
             delay(nowInterval)
             // Stats only feed the UI and notification, so we pause when the screen is off
             if (!host.isInteractive()) {
                 log.d { "Stats monitor paused for tunnel $tunnelId while the screen is off" }
                 host.awaitInteractive()
+                speeds.reset()
                 log.d { "Stats monitor resumed for tunnel $tunnelId" }
             }
         }

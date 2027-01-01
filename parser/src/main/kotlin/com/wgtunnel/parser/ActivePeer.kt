@@ -16,6 +16,9 @@ data class ActivePeer(
     @SerialName("RxBytes") val rxBytes: Long? = null,
     @SerialName("Health") val health: Health? = null,
     @SerialName("HealthReason") val healthReason: String? = null,
+    /** Current speed from the last two stats polls, null until there are two to compare. */
+    @SerialName("RxBytesPerSecond") val rxBytesPerSecond: Long? = null,
+    @SerialName("TxBytesPerSecond") val txBytesPerSecond: Long? = null,
 ) {
     @Serializable
     enum class Health {
